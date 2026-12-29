@@ -4,11 +4,12 @@ import { useCallback, useMemo, useRef, useState, useEffect } from 'react'
 import Link from 'next/link'
 import { useRouter } from 'next/navigation'
 import { SCHEDULE_DAYS, DAY_LABEL, bandOf, deriveNativeSessions, subjectClassKey, classLabel, HOMEROOM_SELF, type ScheduleConfig, homeroomFillAudit } from '@/lib/scheduling'
-import { GRADES, GRADE_LABEL, type ExtraCourse } from '@/lib/allocation'
+import { GRADES, GRADE_LABEL, type ExtraCourse, type AllocationConfig } from '@/lib/allocation'
 import { assembleEngineInput, SCORING_VERSION, type EngineInput, type EngineResult, type PlacedResult, type RoomInfo } from '@/lib/schedule-engine'
 import { useUnsavedGuard } from '@/lib/useUnsavedGuard'
 import OverviewAdjust, { type HomeroomRow, type AdjustExtras } from './OverviewAdjust'
 import ScheduleHealth from './ScheduleHealth'
+import StaffEventModal, { type StaffEventPreset } from './StaffEventModal'
 import { type ChainSeed } from './ChainAdjustModal'
 import { buildExportSheets, buildRosterRows, buildSchoolCsvRows, rowsToXlsx, sheetsToCsv, sheetsToDocx, sheetsToPdf, saveBlob } from '@/lib/schedule-export'
 import type { GradeSubject } from '../schedule-config/page'
@@ -32,6 +33,9 @@ interface Props {
   /** 草稿的最後寫入時間：當版本令牌用，兩台電腦同時編輯時擋下覆蓋（見 schedule-plan PUT） */
   planGeneratedAt?: string | null
   homeroomRows: HomeroomRow[]
+  roles: Record<string, { work: string; base: number | null }>   // 人員異動：本學年度職務
+  works: string[]
+  allocConfig: AllocationConfig
 }
 
 type Progress = { iter: number; best: number; softBest: number; elapsed: number; placed: number; unplaced: number; sinceImproveMs: number; label?: string }
@@ -161,6 +165,17 @@ export default function ScheduleWizardClient(props: Props) {
   const lastVerSig = useRef<string | null>(null)   // 已存成版本的落點指紋，避免同一份重複存
   const workerRef = useRef<Worker | null>(null)
   useEffect(() => () => workerRef.current?.terminate(), [])
+  // 人員異動調課：從調整模式的「👥 人員異動」打開；排課設定「換授課老師」被撞課擋下時，帶 ?staffEvent=1&ck=&subj=&to= 過來
+  const [staffEventOpen, setStaffEventOpen] = useState(false)
+  const [staffPreset, setStaffPreset] = useState<StaffEventPreset | null>(null)
+  useEffect(() => {
+    const q = new URLSearchParams(window.location.search)
+    if (q.get('staffEvent') !== '1') return
+    const ck = q.get('ck') ?? '', subj = q.get('subj') ?? '', to = q.get('to') ?? ''
+    if (ck && subj && to) setStaffPreset({ classKey: ck, subject: subj, toTeacherId: to })
+    setStaffEventOpen(true)
+    window.history.replaceState(null, '', window.location.pathname)
+  }, [])
 
   // 只在排課進行中攔截。跑出來的結果一律自動存成版本快照、離開不會遺失，
   // 沒有「未儲存」這回事了（發布才是決定哪一份算數的動作）。
@@ -652,6 +667,12 @@ ${head}確定撤回？`)) return
     return m
   }, [scheduleConfig, nativeDerived, nativeRoomNames])
 
+  // 人員異動：組換人後引擎輸入用的其餘參數（名字與代理／鐘點名單由視窗自己加上待聘代課）
+  const staffAssembleArgs = useMemo(
+    () => ({ config: scheduleConfig, classCounts, gradeSubjects, gradeHomeroomBase, homeroomHours, extraCourses, hoursByTeacher, supplyByTeacher }),
+    [scheduleConfig, classCounts, gradeSubjects, gradeHomeroomBase, homeroomHours, extraCourses, hoursByTeacher, supplyByTeacher],
+  )
+
   // 調整畫面用：本土語（原班＋語別場次）依老師／教室，唯讀灰格
   const adjustExtras = useMemo<AdjustExtras>(() => {
     const room = new Map<string, { slot: string; main: string; sub: string }[]>()
@@ -993,8 +1014,31 @@ ${head}確定撤回？`)) return
           config={scheduleConfig}
           classCounts={classCounts}
           teacherNames={teacherNames}
+          onStaffEvent={() => setStaffEventOpen(true)}
         />
       ) : null}
+      {(planStatus === 'published' || planStatus === 'final') && props.savedPlan && Array.isArray(props.savedPlan.placed) && (
+        <StaffEventModal
+          open={staffEventOpen}
+          onClose={() => { setStaffEventOpen(false); setStaffPreset(null) }}
+          onPublished={() => window.location.reload()}
+          year={year}
+          placed={props.savedPlan.placed as PlacedResult[]}
+          planGeneratedAt={planAt ?? null}
+          homeroomRows={props.homeroomRows}
+          config={scheduleConfig}
+          assembleArgs={staffAssembleArgs}
+          teacherNames={teacherNames}
+          hourlyTeacherIds={hourlyTeacherIds}
+          substituteTeacherIds={substituteTeacherIds}
+          roles={props.roles}
+          works={props.works}
+          allocConfig={props.allocConfig}
+          nativeByTeacher={nativeCellsByTeacher}
+          preset={staffPreset}
+          onPresetConsumed={() => setStaffPreset(null)}
+        />
+      )}
 
       {/* 本土語場次已移回「排課設定 → 6 本土語場次」統一管理，精靈不重複一份 */}
 
@@ -1283,7 +1327,7 @@ ${head}確定撤回？`)) return
                                   {!stale && oldScoring && <span className="text-amber-600">舊計分（量級對齊前的算法，軟分不可與新版本相比）</span>}
                                 </div>
                               </td>
-                              <td className="text-center text-xs text-zinc-500">{v.source === 'manual' ? '手動調整' : '精靈'}</td>
+                              <td className="text-center text-xs text-zinc-500">{v.source === 'manual' ? '手動調整' : v.source === 'event' ? '人員異動' : '精靈'}</td>
                               <td className={`text-center ${s.unplaced ? 'text-red-600 font-medium' : 'text-zinc-400'}`}>{s.unplaced ?? '—'}</td>
                               <td className={`text-center ${s.mustCount ? 'text-red-600 font-medium' : 'text-zinc-400'}`}>{s.mustCount ?? '—'}</td>
                               <td className={`text-center ${isBest ? 'text-green-700 font-semibold' : 'text-zinc-600'}`}>{s.softPenalty ?? '—'}</td>

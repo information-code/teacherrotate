@@ -1,7 +1,7 @@
 import { guardPage } from '@/lib/staff-server'
 import { getAdminClient } from '@/lib/supabase/admin'
 import ScheduleWizardClient from './ScheduleWizardClient'
-import { normalizeConfig, GRADES, adoptedReduction } from '@/lib/allocation'
+import { normalizeConfig, GRADES, adoptedReduction, baseForTeacher } from '@/lib/allocation'
 import { normalizeScheduleConfig, withCurrentNames } from '@/lib/scheduling'
 import type { GradeSubject } from '../schedule-config/page'
 
@@ -13,13 +13,14 @@ export default async function ScheduleWizardPage() {
   const { data: settingsRows } = await admin.from('settings').select('value').eq('key', 'preference_year')
   const year = Number(settingsRows?.[0]?.value ?? 115)
 
-  const [{ data: cfgRow }, { data: schRow }, { data: profiles }, { data: planRow }, { data: allocs }, { data: hrRows }] = await Promise.all([
+  const [{ data: cfgRow }, { data: schRow }, { data: profiles }, { data: planRow }, { data: allocs }, { data: hrRows }, { data: rotRows }] = await Promise.all([
     admin.from('allocation_config').select('config').eq('year', year).maybeSingle(),
     admin.from('schedule_config').select('config').eq('year', year).maybeSingle(),
     admin.from('profiles').select('id, name, employment_type').neq('status', 'inactive'),
     admin.from('schedule_plan').select('generated_at, plan').eq('year', year).maybeSingle(),
     admin.from('allocation').select('teacher_id, data').eq('year', year),
     admin.from('schedule_homeroom').select('class_key, teacher_id, cells, confirmed_at').eq('year', year),
+    admin.from('rotations').select('teacher_id, work, grade').eq('year', year),   // 人員異動：職務異動的「原職務」與基本節數（只做參考）
   ])
   const allocConfig = normalizeConfig(cfgRow?.config)
   const scheduleConfig = normalizeScheduleConfig(schRow?.config)
@@ -60,6 +61,11 @@ export default async function ScheduleWizardPage() {
     }
   }
 
+  // 人員異動：本學年度職務（輪動資料）＋基本節數，只做參考；職務名稱清單當輸入建議
+  const roles: Record<string, { work: string; base: number | null }> = {}
+  for (const r of rotRows ?? []) if (r.teacher_id && r.work) roles[r.teacher_id] = { work: r.work, base: baseForTeacher(allocConfig, r.work, r.grade ?? null) }
+  const works = Array.from(new Set((rotRows ?? []).map(r => r.work).filter(Boolean))).sort((a, b) => a.localeCompare(b, 'zh-Hant'))
+
   const classCounts: Record<number, number> = {}
   const gradeSubjects: Record<number, GradeSubject[]> = {}
   const gradeHomeroomBase: Record<number, number> = {}
@@ -92,6 +98,9 @@ export default async function ScheduleWizardPage() {
         : null}
       planGeneratedAt={planRow?.generated_at ?? null}
       homeroomRows={(hrRows ?? []) as { class_key: string; teacher_id: string; cells: Record<string, string>; confirmed_at: string | null }[]}
+      roles={roles}
+      works={works}
+      allocConfig={allocConfig}
     />
   )
 }

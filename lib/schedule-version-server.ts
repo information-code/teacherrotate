@@ -17,7 +17,7 @@ export async function createPlanVersion(opts: {
   plan: Json
   userId: string
   label?: string | null
-  source?: 'manual' | 'engine'
+  source?: 'manual' | 'engine' | 'event'   // event＝人員異動發布前後（資料表沒有 CHECK，不需 migration）
   summary?: Json
   weights?: Json
   baseHash?: string
@@ -38,7 +38,7 @@ export async function createPlanVersion(opts: {
   const row = {
     year,
     label: typeof opts.label === 'string' && opts.label.trim() ? opts.label.trim().slice(0, 60) : null,
-    source: opts.source === 'engine' ? 'engine' : 'manual',
+    source: opts.source === 'engine' || opts.source === 'event' ? opts.source : 'manual',
     base_hash: String(baseHash ?? ''),
     summary: summary ?? {},
     weights: weights ?? {},

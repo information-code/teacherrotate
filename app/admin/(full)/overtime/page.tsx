@@ -1,9 +1,9 @@
 import { guardPage, getAdminAccess } from '@/lib/staff-server'
 import { createClient } from '@/lib/supabase/server'
 import { getAdminClient } from '@/lib/supabase/admin'
-import { normalizeScheduleConfig, homeroomLockSlots, deriveNativeSessions } from '@/lib/scheduling'
-import { normalizeConfig as normalizeAllocConfig, GRADES, adoptedReduction, type TeacherAllocation } from '@/lib/allocation'
-import { buildTeacherCourses, type TeacherCourse } from '@/lib/overtime-courses'
+import { normalizeScheduleConfig } from '@/lib/scheduling'
+import { normalizeConfig as normalizeAllocConfig } from '@/lib/allocation'
+import { makeCourseBuilder, type TeacherCourse } from '@/lib/overtime-courses'
 import type { PlacedResult } from '@/lib/schedule-engine'
 import OvertimeClient from './OvertimeClient'
 
@@ -49,38 +49,15 @@ export default async function OvertimePage() {
   let teacherCourses: Record<string, TeacherCourse[]> = {}
   const schedulePlan = (planRow?.plan ?? null) as { status?: string; placed?: PlacedResult[] } | null
   if (schedulePlan && (schedulePlan.status === 'final' || schedulePlan.status === 'published')) {
-    const config = normalizeScheduleConfig(schRow?.config)
-    const allocConfig = normalizeAllocConfig(allocCfgRow?.config)
-    // 本土語場次：配課推導（比照教師課表頁）
-    const extraNames = new Set(allocConfig.extraCourses.map(c => c.lang).filter(Boolean))
-    const hoursByTeacher: Record<string, Record<string, Record<string, number>>> = {}
-    for (const row of allocRows ?? []) {
-      const sgh = (row.data as TeacherAllocation | null)?.subjectGradeHours ?? {}
-      for (const [subj, byGrade] of Object.entries(sgh)) {
-        if (!extraNames.has(subj)) continue
-        ;(hoursByTeacher[row.teacher_id] ??= {})[subj] = byGrade as Record<string, number>
-      }
-    }
-    const derived = deriveNativeSessions({ config, extraCourses: allocConfig.extraCourses, hoursByTeacher })
-    // 導師自上的鎖課格（依配課 breakdown 判斷）
-    const allocById = Object.fromEntries((allocRows ?? []).map(a => [a.teacher_id, a.data as TeacherAllocation | null]))
-    const homeroomLocks: Record<string, string[]> = {}
-    for (const g of GRADES) {
-      const rk = String(adoptedReduction(allocConfig.grades[g]))
-      for (let i = 0; i < allocConfig.grades[g].classCount; i++) {
-        const ck = `${g}-${i}`
-        const d = allocById[config.classTeacher[ck] ?? '']
-        const bd = d?.scenarios?.[rk]?.breakdown ?? d?.scenarios?.['0']?.breakdown
-        homeroomLocks[ck] = homeroomLockSlots(config, g, i, bd as Record<string, number> | undefined)
-      }
-    }
-    teacherCourses = buildTeacherCourses({
-      placed: schedulePlan.placed ?? [],
-      config,
-      homeroomCells: Object.fromEntries((hrRows ?? []).map(r => [r.class_key, (r.cells ?? {}) as Record<string, string>])),
-      homeroomLocks,
-      nativeSessions: derived.sessions,
+    const build = makeCourseBuilder({
+      config: normalizeScheduleConfig(schRow?.config),
+      allocConfig: normalizeAllocConfig(allocCfgRow?.config),
+      allocRows: allocRows ?? [],
     })
+    teacherCourses = build(
+      schedulePlan.placed ?? [],
+      Object.fromEntries((hrRows ?? []).map(r => [r.class_key, (r.cells ?? {}) as Record<string, string>])),
+    )
   }
 
   return (

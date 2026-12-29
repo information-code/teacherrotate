@@ -2,8 +2,8 @@
 // （不用手填星期／節次／班級／領域）。來源比照教師課表頁：
 //  科任課（placed，含單雙週與外師協同）＋導師課（導師填的科目＋導師自上鎖課格）
 //  ＋閩南語配班原班＋本土語語別場次。
-import { classLabel, subjectClassKey, HOMEROOM_SELF, type ScheduleConfig, type DerivedNativeSession } from './scheduling'
-import { GRADE_LABEL } from './allocation'
+import { classLabel, subjectClassKey, HOMEROOM_SELF, homeroomLockSlots, deriveNativeSessions, type ScheduleConfig, type DerivedNativeSession } from './scheduling'
+import { GRADE_LABEL, GRADES, adoptedReduction, type AllocationConfig, type TeacherAllocation } from './allocation'
 import type { PlacedResult } from './schedule-engine'
 
 export interface TeacherCourse {
@@ -90,4 +90,38 @@ export function buildTeacherCourses(args: {
 
   for (const list of Object.values(out)) list.sort((a, b) => a.weekday - b.weekday || a.period - b.period)
   return out
+}
+
+/** 組週課務要的固定資料（設定、本土語場次、導師自上的鎖課格）只算一次，課表與導師課可以換著套：
+ *  超鐘點頁用目前的課表；人員異動發布時用「發布前」和「發布後」兩份比對哪些節次變了。 */
+export function makeCourseBuilder(args: {
+  config: ScheduleConfig
+  allocConfig: AllocationConfig
+  allocRows: { teacher_id: string; data: unknown }[]
+}): (placed: PlacedResult[], homeroomCells: Record<string, Record<string, string>>) => Record<string, TeacherCourse[]> {
+  const { config, allocConfig, allocRows } = args
+  // 本土語場次：配課推導（比照教師課表頁）
+  const extraNames = new Set(allocConfig.extraCourses.map(c => c.lang).filter(Boolean))
+  const hoursByTeacher: Record<string, Record<string, Record<string, number>>> = {}
+  for (const row of allocRows) {
+    const sgh = (row.data as TeacherAllocation | null)?.subjectGradeHours ?? {}
+    for (const [subj, byGrade] of Object.entries(sgh)) {
+      if (!extraNames.has(subj)) continue
+      ;(hoursByTeacher[row.teacher_id] ??= {})[subj] = byGrade as Record<string, number>
+    }
+  }
+  const derived = deriveNativeSessions({ config, extraCourses: allocConfig.extraCourses, hoursByTeacher })
+  // 導師自上的鎖課格（依配課 breakdown 判斷）
+  const allocById = Object.fromEntries(allocRows.map(a => [a.teacher_id, a.data as TeacherAllocation | null]))
+  const homeroomLocks: Record<string, string[]> = {}
+  for (const g of GRADES) {
+    const rk = String(adoptedReduction(allocConfig.grades[g]))
+    for (let i = 0; i < allocConfig.grades[g].classCount; i++) {
+      const ck = `${g}-${i}`
+      const d = allocById[config.classTeacher[ck] ?? '']
+      const bd = d?.scenarios?.[rk]?.breakdown ?? d?.scenarios?.['0']?.breakdown
+      homeroomLocks[ck] = homeroomLockSlots(config, g, i, bd as Record<string, number> | undefined)
+    }
+  }
+  return (placed, homeroomCells) => buildTeacherCourses({ placed, config, homeroomCells, homeroomLocks, nativeSessions: derived.sessions })
 }

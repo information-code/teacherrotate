@@ -199,6 +199,8 @@ export interface AssembleArgs {
   /** 全體科任/行政/鐘點的配課節數（tid → 科目 → 年級 → 節數）：
    *  未手動配班的班級由此自動分配給尚有容量的老師（手動配班優先且必綁定該師）。 */
   supplyByTeacher?: Record<string, Record<string, Record<string, number>>>
+  /** 沒有科任課、但也要算出不排課／本土語占用的老師（人員異動：接課的人原本可能沒有科任課）。 */
+  extraTeacherIds?: string[]
   seed?: number
 }
 
@@ -593,7 +595,7 @@ export function assembleEngineInput(a: AssembleArgs): { input: EngineInput; pref
   const teacherIds = new Set(lessons.map(l => l.teacherId))
   const teacherBlocked: Record<string, string[]> = { ...foreignBlocked }
   const teacherFixed: Record<string, string[]> = {}
-  for (const id of Array.from(teacherIds)) {
+  for (const id of Array.from(new Set([...Array.from(teacherIds), ...(a.extraTeacherIds ?? [])]))) {
     teacherBlocked[id] = Array.from(new Set([...(offByTeacher[id] ?? []), ...Array.from(nativeExtraBlocked[id] ?? [])]))
     // 本土語是「在上課」不是「休息」：連上節數要把它算進去，否則本土語連上六節之後
     // 再被排一堂就變成連 7，而引擎完全看不到（人工課表四期 974 個老師日只出現過 1 次連 7）
@@ -1078,6 +1080,21 @@ class State {
     // 硬限制（不回頭科目的教室）：管理者只在自己認領的日子用教室——先分天再填（甲＝一二三、乙＝三四五），器材不用收
     if (this.roomDayHard.has(l.id) && !this.roomDayPref.get(l.id)!.has(p.day)) return false
     return true
+  }
+
+  /** 這堂課放在 p 時有沒有專科教室可用（不需要教室＝true）。與 canPlace 的教室判斷相同，供人員異動說明撞課原因。 */
+  roomOk(l: EngineLesson, p: Placement): boolean {
+    const pool = this.roomPool.get(l.id)
+    return !pool || pool.some(r => this.planRoom(r.id, l, p) !== null && !this.roomReturnAfter(r.id, l, p))
+  }
+  /** 老師側硬規則第一條卡住的（連 7／連堂後接單節／上空上空），供人員異動說明撞課原因；都沒卡＝null。 */
+  teacherRuleWhy(l: EngineLesson, p: Placement): string | null {
+    const max = this.input.weights.hardParams.maxRunTeacher
+    if (this.teacherRunAfter(l, p) > max) return `連續上課超過 ${max} 節`
+    if (l.coTeacherId && this.teacherRunAfter(l, p, l.coTeacherId) > max) return `外師連續上課超過 ${max} 節`
+    if (this.doubleThenSingle(l, p)) return '連堂後緊接單節'
+    if (this.teacherGapSegsAfter(l, p) > 1) return '上午空堂交錯（上空上空）'
+    return null
   }
 
   /** 這間教室一週時間軸上的老師交接次數（週一第 1 節 → 週五第 7 節，跳過空格）；可模擬把 l 放在 p（同週型才算）。 */
@@ -4444,6 +4461,586 @@ export class SwapFinder {
       if (x.classKey === l.classKey || x.teacherId === l.teacherId || (l.coTeacherId && (x.teacherId === l.coTeacherId || x.coTeacherId === l.coTeacherId)) || (x.coTeacherId && x.coTeacherId === l.teacherId)) out.set(x.id, x)
     }
     return Array.from(out.values())
+  }
+}
+
+// ══════════════════ 人員異動修復（發布後換人 → 撞課偵測 → 找調法） ══════════════════
+// 以正式課表（v1）為起點，把「某班某科」換給新老師，找出因此撞到的課，再找調法。
+// 原則（課務組拍板）：硬規則與權重「必須」級一律不碰（必須級每一條的件數不得比 v1 多）、只動分數；
+// 給多個方案讓課務組去協調。排序＝要協調的人數 → 動的格數 → 分數變化。
+// 導師課照導師已填的科目跟著搬（導師不必重填）：科任課搬進導師課格，被擠出的科目移到同班空出來的格；
+// 單雙週連堂搬動時，另一週的導師課跟著平移。
+export interface RepairReassign { classKey: string; subject: string; fromTeacherId: string; toTeacherId: string; toTeacherName: string }
+export interface RepairConflict {
+  kind: 'clash' | 'blocked' | 'native' | 'room' | 'rule' | 'must'
+  lessonIds: string[]       // clash＝撞在一起的課（第一堂是預設拿起來重排的）；其他＝出問題的那堂（must＝空）
+  teacherId?: string
+  slot?: string             // 'day-period'
+  text: string
+}
+export interface RepairHrMove { classKey: string; from: string; to: string; subject: string; pair?: boolean /* 單雙週另一週的導師課 */ }
+export interface RepairPerson { teacherId: string; name: string; why: string[] }
+export interface RepairOption {
+  key: string                // 落點指紋（去重用）
+  moves: SwapMove[]          // 科任課搬動（不含原地不動的）
+  hrMoves: RepairHrMove[]    // 導師課跟著搬
+  coordinate: RepairPerson[] // 要協調的人（不含這次新進的代課）
+  cells: number              // 動的格數＝科任課搬動＋導師課搬動
+  softDelta: number          // 相對 v1 的軟分變化（負＝變好）
+  breakdown: { label: string; delta: number }[]
+  lines: string[]            // 人看的每一步
+  warnings: string[]         // 不擋，但課務組協調時該知道的（例：導師課同科同日兩節）
+}
+export interface RepairExclusions { lessonIds?: string[]; teacherIds?: string[]; classKeys?: string[] }
+/** 撞課的某一邊（拿起哪幾堂重排）最好的方案：② 標出「搬哪一邊比較省」。 */
+export interface RepairSide {
+  heldIds: string[]
+  best: RepairOption | null
+  /** best＝null 時：這一邊的解（若有）都比前幾名差——至少要協調這麼多人、或同人數但動更多格 */
+  worseThan?: { coordinate: number; cells: number }
+}
+export interface RepairSearchResult { options: RepairOption[]; sides: RepairSide[]; found: number; elapsedMs: number; complete: boolean; reason?: string }
+
+const MUST_UNIT = MUST
+function mustUnits(sc: { penalties: RulePenalty[] }): Map<string, number> {
+  const m = new Map<string, number>()
+  for (const p of sc.penalties) {
+    if (p.key === 'unplaced' || p.count <= 0 || p.points / p.count < UNPLACED_PEN) continue
+    m.set(p.key, Math.floor(p.points / MUST_UNIT + 1e-9))
+  }
+  return m
+}
+/** 單雙週連堂「另一週導師課」記在導師格的哪一格（單週＝次節、雙週＝起始節；與導師填課頁一致）。 */
+function pairSlotOf(l: EngineLesson, p: Placement): string { return l.parity === 'odd' ? `${p.day}-${p.period + 1}` : `${p.day}-${p.period}` }
+function slotText(p: Placement, size: number): string { return `週${DAY_ZH[p.day]}第${p.period}${size === 2 ? `–${p.period + 1}` : ''}節` }
+function slotKeyText(s: string): string { const { day, period } = parseSlotKey(s); return slotZh(day, period) }
+
+export class EventRepair {
+  /** 換人後必須處理的問題（② 撞課清單的紅色）。空＝換完就能直接發布。 */
+  readonly conflicts: RepairConflict[] = []
+  private input: EngineInput
+  private st: State
+  private lessons: EngineLesson[]
+  private byId: Map<string, EngineLesson>
+  private v1 = new Map<string, Placement>()
+  private v1Room = new Map<string, string | null | undefined>()
+  private hr0: Record<string, Record<string, string>>
+  private classTeacher: Record<string, string>
+  private noCoordinate: Set<string>
+  private targetIds: Set<string>
+  private reassignedIds = new Set<string>()
+  private held0: string[] = []
+  private clashes: { held: string; others: string[] }[] = []
+  private baseSoft: number
+  private baseMust: Map<string, number>
+  private basePens: Map<string, { label: string; points: number }>
+  private v1Empty = new Map<string, Set<string>>()
+  private v1MustFillGap = new Map<string, number>()
+  private classLabelOf: Map<string, string>
+  private baseMustLeave: Record<string, string[]>
+
+  constructor(a: {
+    input: EngineInput                                  // assembleEngineInput 組的（extraTeacherIds＝接課的人；待聘的暫時 id 要放進 teacherNames 與代理／鐘點清單）
+    placed: PlacedResult[]                              // 正式課表
+    hrCells?: Record<string, Record<string, string>>    // 導師已填的格
+    classTeacher: Record<string, string>                // classKey → 導師 id
+    reassign: RepairReassign[]
+    noCoordinate?: string[]                             // 不算「要協調」的人（這次新進的代課）
+  }) {
+    this.hr0 = a.hrCells ?? {}
+    this.classTeacher = a.classTeacher
+    this.noCoordinate = new Set(a.noCoordinate ?? [])
+    this.classLabelOf = new Map(a.input.classes.map(c => [c.classKey, c.label]))
+    const strip = (p: PlacedResult): EngineLesson => { const { day: _d, period: _p, roomId: _r, ...l } = p as PlacedResult & { roomId: string | null }; return { ...l } }
+    for (const p of a.placed) { this.v1.set(p.id, { day: p.day, period: p.period }); this.v1Room.set(p.id, p.roomId) }
+
+    // ── v1 基準：同一套設定重新計分（必須級件數、軟分） ──
+    const v1Lessons = a.placed.map(strip)
+    const v1Input: EngineInput = { ...a.input, lessons: v1Lessons, seed: a.input.seed ?? 1 }
+    const v1St = new State(v1Input)
+    const v1ById = new Map(v1Lessons.map(l => [l.id, l]))
+    for (const p of a.placed) v1St.place(v1ById.get(p.id)!, this.v1.get(p.id)!)
+    for (const p of a.placed) if (p.roomId !== undefined) v1St.setRoom(p.id, p.roomId)
+    const s1 = scoreState(v1St)
+    this.baseSoft = s1.soft
+    this.baseMust = mustUnits(s1)
+    this.basePens = new Map(s1.penalties.filter(p => p.key !== 'unplaced').map(p => [p.key, { label: p.label, points: p.points }]))
+    for (const c of a.input.classes) {
+      const occ = v1St.classOcc.get(c.classKey)!
+      this.v1Empty.set(c.classKey, new Set((a.input.classSlots[c.classKey] ?? []).filter(s => !occ.has(s))))
+      this.v1MustFillGap.set(c.classKey, this.mustFillGap(v1St, c.classKey))
+    }
+    // v1 就已經不合法的課（手動調過、設定後來改過）：換人後照舊不算新問題
+    const illegalInV1 = (id: string): boolean => {
+      const l = v1ById.get(id), p = this.v1.get(id)
+      if (!l || !p || !v1St.pos.has(id)) return false
+      v1St.remove(l); const ok = v1St.canPlace(l, p); v1St.place(l, p)
+      return !ok
+    }
+
+    // ── 換人 ──
+    const lessons = a.placed.map(strip)
+    const movedSlotsOf = new Map<string, Set<string>>()   // 原授課老師 → 交出去的課所在格（排課標記跟著課走，不留給原老師）
+    for (const l of lessons) {
+      const r = a.reassign.find(x => x.classKey === l.classKey && x.subject === l.subject && x.fromTeacherId === l.teacherId)
+      if (!r || r.toTeacherId === l.teacherId) continue
+      const p = this.v1.get(l.id)!
+      const set = movedSlotsOf.get(l.teacherId) ?? movedSlotsOf.set(l.teacherId, new Set()).get(l.teacherId)!
+      for (const s of (l.size === 2 ? [`${p.day}-${p.period}`, `${p.day}-${p.period + 1}`] : [`${p.day}-${p.period}`])) set.add(s)
+      l.teacherId = r.toTeacherId; l.teacherName = r.toTeacherName
+      this.reassignedIds.add(l.id)
+    }
+    this.targetIds = new Set(a.reassign.map(r => r.toTeacherId))
+    const mustTeach: Record<string, string[]> = {}
+    for (const [tid, slots] of Object.entries(a.input.teacherMustTeach ?? {})) {
+      const gone = movedSlotsOf.get(tid)
+      const keep = gone ? slots.filter(s => !gone.has(s)) : slots
+      if (keep.length) mustTeach[tid] = keep
+    }
+    this.baseMustLeave = a.input.classMustLeave ?? {}
+    this.input = { ...a.input, lessons, teacherMustTeach: mustTeach, classMustLeave: { ...this.baseMustLeave }, seed: a.input.seed ?? 1 }
+    this.lessons = lessons
+    this.byId = new Map(lessons.map(l => [l.id, l]))
+    this.st = new State(this.input)
+
+    // ── 落位：非接課老師的課照原位；接課老師的課（原有的先、接來的後）同格沒人才放，撞到的拿在手上 ──
+    const isTarget = (l: EngineLesson) => this.targetIds.has(l.teacherId)
+    const order = [
+      ...lessons.filter(l => !isTarget(l)),
+      ...lessons.filter(l => isTarget(l) && !this.reassignedIds.has(l.id)),
+      ...lessons.filter(l => isTarget(l) && this.reassignedIds.has(l.id)),
+    ]
+    for (const l of order) {
+      const p = this.v1.get(l.id)!
+      if (!isTarget(l)) { this.st.place(l, p); continue }
+      const others = this.occupants(l, p)
+      if (others.length) {
+        this.held0.push(l.id)
+        this.clashes.push({ held: l.id, others })
+        const os = others.map(id => this.byId.get(id)!)
+        this.conflicts.push({ kind: 'clash', lessonIds: [l.id, ...others], teacherId: l.teacherId, slot: `${p.day}-${p.period}`,
+          text: `${l.teacherName} ${slotText(p, l.size)} 同時有 ${l.classLabel}${l.subject} 和 ${os.map(o => `${o.classLabel}${o.subject}`).join('、')}` })
+        continue
+      }
+      this.st.place(l, p)
+    }
+    // 接課老師的每一堂課都要在「完整課表」裡驗一次（原有課表放進來時不驗證，不排課時段會被漏掉）
+    const targetLessons = lessons.filter(l => isTarget(l) && this.st.pos.has(l.id))
+    for (let changed = true; changed;) {
+      changed = false
+      for (const l of targetLessons) {
+        const p = this.st.pos.get(l.id); if (!p) continue
+        this.st.remove(l)
+        if (this.st.canPlace(l, p) || illegalInV1(l.id)) { this.st.place(l, p); continue }
+        this.held0.push(l.id)
+        this.conflicts.push(this.describe(l, p))
+        changed = true
+      }
+    }
+    this.syncRooms()
+
+    // ── 換人後新出現的必須級違規：拿在手上的課以「影子老師」放回原位計分（撞課本身不算進來） ──
+    if (this.held0.length || this.reassignedIds.size) {
+      const held = new Set(this.held0)
+      const ghostLessons = lessons.map(l => held.has(l.id) ? { ...l, teacherId: `__ghost__${l.id}` } : { ...l })
+      const gSt = new State({ ...this.input, lessons: ghostLessons, classMustLeave: this.baseMustLeave })
+      for (const l of ghostLessons) gSt.place(l, this.v1.get(l.id)!)
+      for (const l of ghostLessons) { const r = this.v1Room.get(l.id); if (r !== undefined) gSt.setRoom(l.id, r) }
+      const sg = scoreState(gSt)
+      const gm = mustUnits(sg)
+      const baseItems = new Map(s1.penalties.map(p => [p.key, new Set(p.items)]))
+      for (const p of sg.penalties) {
+        if ((gm.get(p.key) ?? 0) <= (this.baseMust.get(p.key) ?? 0)) continue
+        const fresh = p.items.filter(it => !baseItems.get(p.key)?.has(it))
+        this.conflicts.push({ kind: 'must', lessonIds: [], text: `${p.label}：${(fresh.length ? fresh : p.items).slice(0, 4).join('；')}` })
+      }
+    }
+  }
+
+  /** 接課後的課表（尚未調課；撞到的課不在裡面）裡，這位老師同格已有的課。 */
+  private occupants(l: EngineLesson, p: Placement): string[] {
+    const set = new Set<string>()
+    for (const sl of this.st.slotsOf(l, p)) {
+      const c = this.st.classOcc.get(l.classKey)?.get(sl); if (c && c !== l.id) set.add(c)
+      for (const tid of [l.teacherId, l.coTeacherId]) {
+        if (!tid) continue
+        const cell = this.st.teacherOcc.get(tid)?.get(sl)
+        for (const id of [cell?.w, l.parity !== 'even' ? cell?.o : undefined, l.parity !== 'odd' ? cell?.e : undefined]) if (id && id !== l.id) set.add(id)
+      }
+    }
+    return Array.from(set)
+  }
+
+  /** 這堂（拿在手上的）課為什麼不能留在原位：以老師的角度說。 */
+  private describe(l: EngineLesson, p: Placement): RepairConflict {
+    const slot = `${p.day}-${p.period}`
+    const base = { lessonIds: [l.id], teacherId: l.teacherId, slot }
+    const what = `${l.classLabel}${l.subject} ${slotText(p, l.size)}`
+    for (const sl of this.st.slotsOf(l, p)) {
+      if ((this.input.teacherFixed[l.teacherId] ?? []).includes(sl)) return { ...base, kind: 'native', text: `${what}：${l.teacherName} ${slotKeyText(sl)} 有本土語課` }
+      if ((this.input.teacherBlocked[l.teacherId] ?? []).includes(sl)) return { ...base, kind: 'blocked', text: `${what}：${slotKeyText(sl)} 是 ${l.teacherName} 的不排課時段` }
+      if (l.coTeacherId && (this.input.teacherBlocked[l.coTeacherId] ?? []).includes(sl)) return { ...base, kind: 'rule', text: `${what}：外師 ${l.coTeacherName ?? ''} 該時段不可到校` }
+    }
+    if (!this.st.roomOk(l, p)) return { ...base, kind: 'room', text: `${what}：換人後該時段沒有可用的專科教室` }
+    const why = this.st.teacherRuleWhy(l, p)
+    return { ...base, kind: 'rule', text: `${what}：${l.teacherName} ${why ?? '違反硬規則（同科同日／科目互斥／半天日導師課…）'}` }
+  }
+
+  private syncRooms() {
+    this.st.pos.forEach((_p, id) => { const r = this.v1Room.get(id); if (r !== undefined) this.st.setRoom(id, r) })
+  }
+
+  /** 拿在手上待重排的課（預設）。 */
+  get heldLessonIds(): string[] { return [...this.held0] }
+  /** 換人後完全沒有問題＝不用調課，直接發布。 */
+  get clean(): boolean { return this.conflicts.length === 0 }
+  lesson(id: string): EngineLesson | undefined { return this.byId.get(id) }
+
+  private frozenOf(ex: RepairExclusions | undefined): { lessons: Set<string>; classes: Set<string> } {
+    const lessons = new Set(ex?.lessonIds ?? [])
+    const teachers = new Set(ex?.teacherIds ?? [])
+    const classes = new Set(ex?.classKeys ?? [])
+    for (const [ck2, tid] of Object.entries(this.classTeacher)) if (tid && teachers.has(tid)) classes.add(ck2)   // 導師不要動＝她班上的導師課不變
+    for (const l of this.lessons) {
+      if (teachers.has(l.teacherId) || (l.coTeacherId && teachers.has(l.coTeacherId))) lessons.add(l.id)
+      if ((ex?.classKeys ?? []).includes(l.classKey)) lessons.add(l.id)
+      if (classes.has(l.classKey) && l.parity !== 'weekly') lessons.add(l.id)   // 單雙週搬了，另一週的導師課就跟著動
+    }
+    return { lessons, classes }
+  }
+
+  /** 找方案：逐出連鎖（最多 maxDepth 層、每步最多逐出 2 堂），在時間內收集所有完整解，去重後依「協調人數 → 格數 → 分數」排序。 */
+  search(opts: { exclusions?: RepairExclusions; timeMs?: number; maxDepth?: number; limit?: number; onProgress?: (found: number, elapsedMs: number) => void } = {}): RepairSearchResult {
+    const t0 = Date.now(), timeMs = opts.timeMs ?? 12000, maxDepth = opts.maxDepth ?? 3, limit = opts.limit ?? 5
+    const elapsed = () => Date.now() - t0
+    if (!this.held0.length) {
+      const mustOnly = this.conflicts.some(c => c.kind === 'must')
+      return { options: [], sides: [], found: 0, elapsedMs: 0, complete: true, reason: mustOnly ? '換人後新增必須級違規，但沒有撞課的課可以搬——請改換人安排' : undefined }
+    }
+    const { lessons: frozen, classes: frozenClasses } = this.frozenOf(opts.exclusions)
+    // 不要動的班：導師課格全部當成必留（科任課進不來）
+    for (const ck2 of frozenClasses) this.input.classMustLeave[ck2] = Array.from(new Set([...(this.baseMustLeave[ck2] ?? []), ...Array.from(this.v1Empty.get(ck2) ?? [])]))
+    const restoreMustLeave = () => { for (const ck2 of frozenClasses) this.input.classMustLeave[ck2] = this.baseMustLeave[ck2] ?? [] }
+
+    // 撞課兩邊都試：拿起接來的那堂（預設），或拿起原本在那格的課
+    const clashOf = new Map(this.clashes.map(c => [c.held, c.others]))
+    const choices: string[][][] = this.held0.map(id => {
+      const alts: string[][] = []
+      if (!frozen.has(id)) alts.push([id])
+      const others = clashOf.get(id)
+      if (others && others.every(o => !frozen.has(o) && !this.held0.includes(o))) alts.push(others)
+      return alts
+    })
+    if (choices.some(c => !c.length)) { restoreMustLeave(); return { options: [], sides: [], found: 0, elapsedMs: elapsed(), complete: true, reason: '有撞課的課被標成「不要動」，而且另一邊也不能動' } }
+    let combos: string[][][] = [[]]
+    for (const alts of choices) { const next: string[][][] = []; for (const c of combos) for (const alt of alts) next.push([...c, alt]); combos = next.slice(0, 16) }
+
+    // 全體前幾名＋每一邊（拿起哪幾堂）各自最好的一個（② 標出「搬哪一邊比較省」）。
+    // 剪枝只看全體第 limit 名：某一邊最好的解若比它還差，那一邊本來就不會被選，標「比前幾名都差」即可
+    // （每一邊各自留門檻的話，還沒找到解的那一邊整層不剪，實測慢三倍）
+    const merged = new Map<string, RepairOption>()   // 同一組課（核心）只留最好的
+    const sideBest: (RepairOption | null)[] = combos.map(() => null)
+    const seen = new Set<string>()
+    let found = 0, timedOut = false
+    const rank = (o: RepairOption) => [o.coordinate.length, o.cells, o.softDelta]
+    const better = (x: RepairOption, y: RepairOption) => { const a2 = rank(x), b2 = rank(y); for (let i = 0; i < 3; i++) if (a2[i] !== b2[i]) return a2[i] < b2[i]; return false }
+    // 門檻＝目前第 limit 名的（協調人數, 格數）：嚴格比它差的不可能進前幾名，不必計分、也不必往下搜
+    let globalBound: [number, number] | null = null
+    const lexGt = (a2: [number, number], b2: [number, number]) => a2[0] > b2[0] || (a2[0] === b2[0] && a2[1] > b2[1])
+    const boundFor = (_ci: number): [number, number] | null => globalBound
+    const record = (ci: number, core: string, opt: RepairOption) => {
+      if (!sideBest[ci] || better(opt, sideBest[ci]!)) sideBest[ci] = opt
+      const cur = merged.get(core)
+      if (cur && !better(opt, cur)) return
+      merged.set(core, opt)
+      if (merged.size >= limit) {
+        const w = Array.from(merged.values()).sort((x, y) => better(x, y) ? -1 : better(y, x) ? 1 : 0)[limit - 1]
+        globalBound = [w.coordinate.length, w.cells]
+      }
+    }
+    const worse = (ci: number, coord: number, cells: number) => { const b = boundFor(ci); return b !== null && lexGt([coord, cells], b) }
+    const gridOf = new Map<string, Placement[]>()
+    const grid = (x: EngineLesson) => {
+      let g = gridOf.get(x.id)
+      if (!g) { g = Array.from(new Set(this.input.classSlots[x.classKey] ?? [])).map(s => parseSlotKey(s)); gridOf.set(x.id, g) }
+      return g
+    }
+
+    for (let depth = 0; depth <= maxDepth && !timedOut; depth++) {
+      for (let ci = 0; ci < combos.length; ci++) {
+        const combo = combos[ci]
+        if (timedOut) break
+        const held = combo.flat()
+        // 這組要拿起來的課：原本在格子上的先拿下，預設拿著的（這組選擇不拿的）放回原位
+        const putBack = this.held0.filter(id => !held.includes(id))
+        const lifted = held.filter(id => this.st.pos.has(id))
+        const liftedPos = lifted.map(id => this.st.pos.get(id)!)
+        lifted.forEach(id => this.st.remove(this.byId.get(id)!))
+        const ok = putBack.every(id => { const l = this.byId.get(id)!, p = this.v1.get(id)!; if (!this.st.canPlace(l, p)) return false; this.st.place(l, p); return true })
+        if (ok) {
+          const touched = new Set<string>(held)
+          const isHeld = new Set(held)
+          const origin = new Map<string, Placement>(held.map(id => [id, this.v1.get(id)!]))
+          const blockersOf = (x: EngineLesson, p: Placement): string[] | null => {
+            const set = new Set<string>()
+            for (const sl of this.st.slotsOf(x, p)) {
+              const c = this.st.classOcc.get(x.classKey)?.get(sl); if (c && c !== x.id) set.add(c)
+              for (const tid of [x.teacherId, x.coTeacherId]) {
+                if (!tid) continue
+                const cell = this.st.teacherOcc.get(tid)?.get(sl)
+                for (const id of [cell?.w, x.parity !== 'even' ? cell?.o : undefined, x.parity !== 'odd' ? cell?.e : undefined]) if (id && id !== x.id) set.add(id)
+              }
+            }
+            if (!set.size || set.size > 2) return null
+            for (const id of set) if (touched.has(id) || frozen.has(id)) return null
+            return Array.from(set)
+          }
+          const leaf = () => {
+            const moves: SwapMove[] = []
+            for (const id of touched) {
+              const p = this.st.pos.get(id)!, o = this.v1.get(id)!
+              if (p.day !== o.day || p.period !== o.period) moves.push({ id, day: p.day, period: p.period })
+            }
+            moves.sort((x, y) => x.id < y.id ? -1 : 1)
+            const key = moves.map(m => `${m.id}@${m.day}-${m.period}`).join(' ')
+            if (seen.has(key)) return
+            seen.add(key)
+            const opt = this.buildOption(moves, key, boundFor(ci))
+            if (!opt) return
+            found++
+            const core = moves.map(m => m.id).join(' ')
+            record(ci, core, opt)
+            if (found % 20 === 0) opts.onProgress?.(found, elapsed())
+          }
+          const solve = (queue: EngineLesson[], d: number) => {
+            if (elapsed() > timeMs) { timedOut = true; return }
+            if (!queue.length) { leaf(); return }
+            const [x, ...rest] = queue
+            const xo = origin.get(x.id)!
+            const all = grid(x)
+            // 拿在手上的課先試原位（另一邊搬走後可能就空了）；被逐出的課原位已被占，略過
+            const order = isHeld.has(x.id)
+              ? [xo, ...all.filter(p => !(p.day === xo.day && p.period === xo.period))]
+              : all.filter(p => !(p.day === xo.day && p.period === xo.period))
+            for (const p of order) {
+              if (!this.st.canPlace(x, p)) continue
+              this.st.place(x, p); solve(rest, d); this.st.remove(x)
+              if (timedOut) return
+            }
+            if (d <= 0) return
+            for (const p of order) {
+              const bl = blockersOf(x, p); if (!bl) continue
+              const bs = bl.map(id => this.byId.get(id)!)
+              const bpos = bs.map(b => this.st.pos.get(b.id)!)
+              bs.forEach(b => this.st.remove(b))
+              if (this.st.canPlace(x, p)) {
+                this.st.place(x, p)
+                bs.forEach((b, i) => { touched.add(b.id); origin.set(b.id, bpos[i]) })
+                // 被逐出的課一定得搬（原位已被占）：它們的老師一定要協調、格數至少這麼多 → 已經比門檻差就不往下
+                const ppl = new Set<string>()
+                let evicted = 0
+                for (const id of touched) {
+                  if (isHeld.has(id)) continue
+                  evicted++
+                  const e = this.byId.get(id)!
+                  for (const tid of [e.teacherId, e.coTeacherId]) if (tid && !this.noCoordinate.has(tid)) ppl.add(tid)
+                }
+                if (!worse(ci, ppl.size, evicted)) solve([...bs, ...rest], d - 1)
+                bs.forEach(b => { touched.delete(b.id); origin.delete(b.id) })
+                this.st.remove(x)
+              }
+              bs.forEach((b, i) => this.st.place(b, bpos[i]))
+              if (timedOut) return
+            }
+          }
+          solve(held.map(id => this.byId.get(id)!), depth)
+        }
+        // 還原成預設狀態：這組放回去的課拿起來、這組拿起來的課放回原位
+        putBack.forEach(id => { if (this.st.pos.has(id)) this.st.remove(this.byId.get(id)!) })
+        lifted.forEach((id, i) => this.st.place(this.byId.get(id)!, liftedPos[i]))
+      }
+    }
+    this.syncRooms()
+    restoreMustLeave()
+    const sortOpts = (xs: RepairOption[]) => xs.sort((x, y) => better(x, y) ? -1 : better(y, x) ? 1 : 0)
+    const options = sortOpts(Array.from(merged.values())).slice(0, limit)
+    const gb = globalBound as [number, number] | null
+    const sides: RepairSide[] = combos.map((c, ci) => ({ heldIds: c.flat(), best: sideBest[ci], ...(!sideBest[ci] && gb ? { worseThan: { coordinate: gb[0], cells: gb[1] } } : {}) }))
+    return { options, sides, found, elapsedMs: elapsed(), complete: !timedOut, reason: options.length ? undefined : (timedOut ? '時間內沒找到不違反必須級的調法' : '在目前的深度內找不到不違反必須級的調法') }
+  }
+
+  /** 目前 State（所有課都已落位）算成一個方案；必須級件數比 v1 多或導師課搬不動＝null。 */
+  private buildOption(moves: SwapMove[], key: string, bound: [number, number] | null = null): RepairOption | null {
+    // 先做便宜的：導師不排課時段沒排到科任課（必須級最常被調壞的一條，只看這幾班）
+    for (const ck2 of new Set(moves.map(m => this.byId.get(m.id)!.classKey))) if (this.mustFillGap(this.st, ck2) > (this.v1MustFillGap.get(ck2) ?? 0)) return null
+    const hr = this.hrPlan(moves)
+    if (!hr) return null
+    const name = (tid: string) => this.input.teacherNames[tid] ?? tid
+    const people = new Map<string, string[]>()
+    const add = (tid: string | undefined, why: string) => { if (!tid || this.noCoordinate.has(tid)) return; (people.get(tid) ?? people.set(tid, []).get(tid)!).push(why) }
+    const lines: string[] = []
+    for (const m of moves) {
+      const l = this.byId.get(m.id)!, o = this.v1.get(m.id)!
+      const line = `${l.classLabel} ${l.subject}（${l.teacherName}）${slotText(o, l.size)} → ${slotText(m, l.size)}`
+      lines.push(line)
+      add(l.teacherId, line)
+      if (l.coTeacherId) add(l.coTeacherId, `${line}（協同）`)
+    }
+    for (const h of hr.moves) {
+      const line = `${this.classLabelOf.get(h.classKey) ?? h.classKey} 導師課「${h.subject}」${slotKeyText(h.from)} → ${slotKeyText(h.to)}${h.pair ? '（單雙週的另一週）' : ''}`
+      lines.push(line)
+    }
+    for (const ck2 of hr.changed) add(this.classTeacher[ck2], `${this.classLabelOf.get(ck2) ?? ck2} 導師課時段變動`)
+    const coordinate = Array.from(people, ([teacherId, why]) => ({ teacherId, name: name(teacherId), why })).sort((x, y) => x.name.localeCompare(y.name, 'zh-Hant'))
+    const cells = moves.length + hr.moves.length
+    if (bound && (coordinate.length > bound[0] || (coordinate.length === bound[0] && cells > bound[1]))) return null
+    // 全校計分（最貴）：必須級每一條都不得比 v1 多
+    const sc = scoreState(this.st)
+    if (sc.penalties.some(p => p.key === 'unplaced')) return null
+    const mu = mustUnits(sc)
+    for (const [k, n] of mu) if (n > (this.baseMust.get(k) ?? 0)) return null
+    const cur = new Map(sc.penalties.filter(p => p.key !== 'unplaced').map(p => [p.key, { label: p.label, points: p.points }]))
+    const bd: { label: string; delta: number }[] = []
+    for (const k of new Set([...Array.from(this.basePens.keys()), ...Array.from(cur.keys())])) {
+      const a2 = this.basePens.get(k), b2 = cur.get(k)
+      const isMust = (mu.get(k) ?? 0) > 0 || (this.baseMust.get(k) ?? 0) > 0
+      if (isMust) continue
+      const d = Math.round((b2?.points ?? 0) - (a2?.points ?? 0))
+      if (d) bd.push({ label: (b2 ?? a2)!.label, delta: d })
+    }
+    bd.sort((x, y) => Math.abs(y.delta) - Math.abs(x.delta))
+    return { key, moves, hrMoves: hr.moves, coordinate, cells, softDelta: Math.round(sc.soft - this.baseSoft), breakdown: bd, lines, warnings: hr.warnings }
+  }
+
+  /** 這班「導師不排課時段」沒有週課科任的格數（單雙週只蓋一半＝沒蓋；與 scoreState 的 mustFill 同義）。 */
+  private mustFillGap(st: State, ck2: string): number {
+    const occ = st.classOcc.get(ck2)
+    let n = 0
+    for (const s of st.input.classMustFill[ck2] ?? []) { const id = occ?.get(s); if (!id || st.lessonById.get(id)?.parity !== 'weekly') n++ }
+    return n
+  }
+
+  /** 導師課跟著搬：科任課占走的導師格 → 移到同班空出來的格（優先「擠它的那堂課原本的格」，其次同一天、再其次該科當天還沒有的日子）；
+   *  單雙週連堂的另一週導師課跟著區塊平移。回傳新導師格（只含有變動的班）。 */
+  private hrPlan(moves: SwapMove[]): { moves: RepairHrMove[]; changed: string[]; cells: Record<string, Record<string, string>>; warnings: string[] } | null {
+    const out: RepairHrMove[] = [], changed: string[] = [], warnings: string[] = []
+    const cells: Record<string, Record<string, string>> = {}
+    const classes = Array.from(new Set(moves.map(m => this.byId.get(m.id)!.classKey)))
+    for (const ck2 of classes) {
+      const hr0 = this.hr0[ck2] ?? {}
+      const occ1 = this.st.classOcc.get(ck2)!
+      const e0 = this.v1Empty.get(ck2) ?? new Set<string>()
+      const e1 = new Set((this.input.classSlots[ck2] ?? []).filter(s => !occ1.has(s)))
+      const gone = Array.from(e0).filter(s => !e1.has(s))
+      const come = Array.from(e1).filter(s => !e0.has(s))
+      const pairs: RepairHrMove[] = []
+      for (const m of moves) {
+        const l = this.byId.get(m.id)!
+        if (l.classKey !== ck2 || l.parity === 'weekly') continue
+        const from = pairSlotOf(l, this.v1.get(m.id)!), to = pairSlotOf(l, m)
+        if (hr0[from] && from !== to) pairs.push({ classKey: ck2, from, to, subject: hr0[from], pair: true })
+      }
+      if (!gone.length && !pairs.length) continue
+      const hr1: Record<string, string> = { ...hr0 }
+      const items = gone.filter(s => hr0[s]).map(s => ({ from: s, subject: hr0[s] }))
+      for (const it of items) delete hr1[it.from]
+      for (const p of pairs) delete hr1[p.from]
+      for (const p of pairs) hr1[p.to] = p.subject
+      const free = new Set(come)
+      const mustFill = new Set(this.input.classMustFill[ck2] ?? [])
+      const dayHas = (d: number, subj: string) => Object.entries(hr1).some(([s, v]) => v === subj && parseSlotKey(s).day === d && !occ1.has(s))
+      const weekly: RepairHrMove[] = []
+      for (const it of items) {
+        // 落點優先：同一天（當天科目組成不變）→ 當天還沒有這科的日子 → 擠它的那堂課原本的格 → 任一空出來的格
+        // （同順位裡，擠它的那堂課原本的格優先——等於兩格對調，最好跟導師說明）
+        let origin: string | undefined
+        const byId = occ1.get(it.from)
+        const by = byId ? this.byId.get(byId) : undefined
+        if (by) {
+          const now = this.st.pos.get(by.id)!, was = this.v1.get(by.id)!
+          const idx = this.st.slotsOf(by, now).indexOf(it.from)
+          origin = this.st.slotsOf(by, was)[idx]
+        }
+        const fd = parseSlotKey(it.from).day
+        const pool = Array.from(free).filter(s => !mustFill.has(s)).sort((x, y) => (x === origin ? -1 : 0) - (y === origin ? -1 : 0))
+        const to = pool.find(s => parseSlotKey(s).day === fd)
+          ?? pool.find(s => !dayHas(parseSlotKey(s).day, it.subject))
+          ?? pool[0] ?? Array.from(free)[0]
+        if (!to) return null
+        free.delete(to)
+        hr1[to] = it.subject
+        weekly.push({ classKey: ck2, from: it.from, to, subject: it.subject })
+      }
+      for (const s of free) if (hr1[s] && !pairs.some(p => p.to === s)) delete hr1[s]   // 空出來的格若殘留舊資料（原本被科任課蓋住、看不見的），清掉
+      for (const w2 of weekly) {
+        const d = parseSlotKey(w2.to).day
+        const n = Object.entries(hr1).filter(([s, v]) => v === w2.subject && parseSlotKey(s).day === d && !occ1.has(s)).length
+        if (n > 1) warnings.push(`${this.classLabelOf.get(ck2) ?? ck2} 導師課「${w2.subject}」週${DAY_ZH[d]}會有 ${n} 節`)
+      }
+      out.push(...pairs, ...weekly)
+      cells[ck2] = hr1
+      if (gone.length || pairs.length) changed.push(ck2)
+    }
+    return { moves: out, changed, cells, warnings }
+  }
+
+  /** 套一組搬動（選定的方案或存起來的方案），全部合法才算；回傳方案明細，或卡住的原因。發布前重新檢查用。 */
+  evaluate(moves: SwapMove[]): { ok: true; option: RepairOption } | { ok: false; error: string } {
+    const r = this.withApplied(moves, () => {
+      const sorted = [...moves].sort((x, y) => x.id < y.id ? -1 : 1)
+      return this.buildOption(sorted, sorted.map(m => `${m.id}@${m.day}-${m.period}`).join(' '))
+    })
+    if (!r.ok) return r
+    if (!r.value) return { ok: false, error: '這組調法會讓必須級違規變多，或導師課搬不動' }
+    return { ok: true, option: r.value }
+  }
+
+  /** 套用方案後的完整結果：新課表（含教室重配）與有變動班級的新導師格。moves 空＝換完不用調課。 */
+  materialize(moves: SwapMove[]): { ok: true; placed: PlacedResult[]; hrCells: Record<string, Record<string, string>> } | { ok: false; error: string } {
+    const r = this.withApplied(moves, () => {
+      const hr = this.hrPlan(moves)
+      const snap: PlacedResult[] = []
+      this.st.pos.forEach((p, id) => { const l = this.byId.get(id)!; snap.push({ ...l, day: p.day, period: p.period, roomId: this.st.roomOf.get(id) ?? null }) })
+      return { hr, snap }
+    })
+    if (!r.ok) return r
+    if (!r.value.hr) return { ok: false, error: '導師課搬不動' }
+    const placed = reassignRooms(r.value.snap, this.input.rooms, this.input.weights)
+    return { ok: true, placed, hrCells: r.value.hr.cells }
+  }
+
+  /** 暫時套用 moves（拿著的課沒列在 moves 裡＝放回原位），在全部合法的狀態下執行 fn，結束後還原。 */
+  private withApplied<T>(moves: SwapMove[], fn: () => T): { ok: true; value: T } | { ok: false; error: string } {
+    const ids = new Set([...moves.map(m => m.id), ...this.held0])
+    const journal: { l: EngineLesson; from: Placement }[] = []
+    for (const id of ids) {
+      const l = this.byId.get(id); if (!l) return { ok: false, error: '找不到課（課表在協調期間被改過？）' }
+      const p = this.st.pos.get(id); if (p) { journal.push({ l, from: p }); this.st.remove(l) }
+    }
+    const restore = () => {
+      for (const id of ids) { const l = this.byId.get(id)!; if (this.st.pos.has(id)) this.st.remove(l) }
+      for (const j of journal) this.st.place(j.l, j.from)
+      this.syncRooms()
+    }
+    const target = new Map(moves.map(m => [m.id, { day: m.day, period: m.period }]))
+    // 放置順序會影響「上空上空」這類看整天的規則（先放兩頭、中間還沒放＝暫時交錯）：放不進的先跳過，下一輪再試
+    let todo = Array.from(ids)
+    while (todo.length) {
+      const next: string[] = []
+      for (const id of todo) {
+        const l = this.byId.get(id)!, p = target.get(id) ?? this.v1.get(id)!
+        if (this.st.canPlace(l, p)) this.st.place(l, p); else next.push(id)
+      }
+      if (next.length === todo.length) {
+        const l = this.byId.get(next[0])!, p = target.get(next[0]) ?? this.v1.get(next[0])!
+        const err = `${l.classLabel} ${l.subject}（${l.teacherName}）放不進 ${slotText(p, l.size)}`
+        restore(); return { ok: false, error: err }
+      }
+      todo = next
+    }
+    const value = fn()
+    restore()
+    return { ok: true, value }
   }
 }
 

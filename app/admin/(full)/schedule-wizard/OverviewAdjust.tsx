@@ -53,6 +53,8 @@ interface Props {
   hrForceClasses?: string[]
   onGradeChange?: (g: number) => void                  // 內嵌時「定位」到某班要切年級
   onDiscard?: () => void                               // 內嵌時「放棄全部微調」（回到這一輪的起點、清掉草稿）
+  /** 發布後有老師請假／接替／代課：打開人員異動調課（視窗在上層，它要組引擎輸入的全部資料）。 */
+  onStaffEvent?: () => void
 }
 
 const EMPTY_EXTRAS = new Map<string, ExtraCell[]>()   // 穩定引用：避免每次 render 產生新 Map 讓子元件重算
@@ -71,7 +73,7 @@ type TrayItem =
   | { key: string; kind: 'lesson'; lesson: PlacedResult }
   | { key: string; kind: 'hr'; classKey: string; subject: string }
 
-export default function OverviewAdjust({ year, planStatus, setPlanStatus, savedPlan, homeroomRows, config, classCounts, teacherNames, baseHash, engineInput, embedded = false, gradeSel: gradeSelProp, mode: modeProp, focusId: focusIdProp, extras, onPlacedChange, onPersisted, onGradeChange, onDiscard, onDirtyChange, chainRequest, onChainConsumed, onVersionSaved, onPlanAt, onUnpublish, hrForceClasses, planGeneratedAt }: Props) {
+export default function OverviewAdjust({ year, planStatus, setPlanStatus, savedPlan, homeroomRows, config, classCounts, teacherNames, baseHash, engineInput, embedded = false, gradeSel: gradeSelProp, mode: modeProp, focusId: focusIdProp, extras, onPlacedChange, onPersisted, onGradeChange, onDiscard, onDirtyChange, chainRequest, onChainConsumed, onVersionSaved, onPlanAt, onUnpublish, hrForceClasses, planGeneratedAt, onStaffEvent }: Props) {
   const [modeState, setModeState] = useState<'class' | 'teacher' | 'room'>('class')
   const [teacherSelState, setTeacherSel] = useState('')
   const [roomSelState, setRoomSel] = useState('')
@@ -1024,6 +1026,10 @@ export default function OverviewAdjust({ year, planStatus, setPlanStatus, savedP
           {adjustMode && undoStack.length > 0 && <button onClick={undo} className="btn btn-secondary text-xs py-0.5">↩ 復原</button>}
           {adjustMode && embedded && onDiscard && adjustments.length > 0 && (
             <button onClick={onDiscard} className="btn btn-danger text-xs py-0.5" title="回到這份課表微調前的樣子；資料庫裡的草稿微調一併清掉">✕ 放棄全部微調（{adjustments.length} 筆）</button>
+          )}
+          {!embedded && onStaffEvent && (planStatus === 'published' || planStatus === 'final') && (
+            <button onClick={onStaffEvent} className="btn btn-secondary text-xs py-0.5"
+              title="有老師請假、接替職務或新來代課：登記誰的課交給誰，系統找出撞課並列出調課方案，協調完畢後發布成新版課表">👥 人員異動</button>
           )}
           {/* 三顆階段鈕：往回（撤回發布）→ 原地暫停（收回填課）→ 往前（發布全校）。
               同一排、依方向排序，才看得出它們是同一件事的三個方向。 */}

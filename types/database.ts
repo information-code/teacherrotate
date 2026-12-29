@@ -172,6 +172,22 @@ export type Database = {
         Update: Partial<Database['public']['Tables']['schedule_plan_version']['Insert']>
         Relationships: []
       }
+      schedule_event: {
+        Row: {
+          id: string; year: number; title: string; status: string; data: Json
+          base_generated_at: string | null; version_before_id: string | null; version_after_id: string | null
+          created_by: string | null; created_at: string; updated_at: string
+          published_at: string | null; published_by: string | null
+        }
+        Insert: {
+          id?: string; year: number; title?: string; status?: string; data?: Json
+          base_generated_at?: string | null; version_before_id?: string | null; version_after_id?: string | null
+          created_by?: string | null; created_at?: string; updated_at?: string
+          published_at?: string | null; published_by?: string | null
+        }
+        Update: Partial<Database['public']['Tables']['schedule_event']['Insert']>
+        Relationships: []
+      }
       schedule_homeroom: {
         Row: { year: number; class_key: string; teacher_id: string; cells: Json; confirmed_at: string | null; updated_at: string }
         Insert: { year: number; class_key: string; teacher_id: string; cells?: Json; confirmed_at?: string | null; updated_at?: string }
