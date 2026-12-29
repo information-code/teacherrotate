@@ -1,3 +1,4 @@
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { createServerClient } from '@supabase/ssr'
 import { NextResponse, type NextRequest } from 'next/server'
 
@@ -25,7 +26,9 @@ export async function middleware(request: NextRequest) {
     }
   )
 
-  const { data: { user } } = await supabase.auth.getUser()
+  // 每個請求（含側欄預先載入、每支 API）都會經過這裡：在本機驗 JWT，不再每次連線問 Supabase Auth。
+  // token 快過期時 getClaims 會先換新，新 cookie 由上面的 setAll 寫回回應（見 lib/supabase/auth-user.ts）。
+  const user = await getAuthUser(supabase)
   const { pathname } = request.nextUrl
 
   // 靜態資源跳過

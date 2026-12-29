@@ -1,4 +1,5 @@
 import 'server-only'
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
@@ -10,7 +11,7 @@ import { homeroomBreakdown, normalizeConfig, adoptedReduction, type TeacherAlloc
  *  科目與節數不超過配課；confirm 時需全數填滿。 */
 export async function PUT(request: NextRequest) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 
   const { year, cells, confirm, unconfirm } = await request.json()

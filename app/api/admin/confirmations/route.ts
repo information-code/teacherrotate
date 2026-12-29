@@ -1,4 +1,5 @@
 import 'server-only'
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
@@ -14,7 +15,7 @@ async function checkAdmin(userId: string) {
 /** 取得所有教師的確認狀態（含目標分類、志願鎖定狀態） */
 export async function GET() {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (!(await hasPerms(user.id, ['confirmations']))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
@@ -66,7 +67,7 @@ export async function GET() {
 /** 重置確認狀態（PATCH body: { id } = 個別重置；body: { all: true } = 全體重置） */
 export async function PATCH(request: Request) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (!(await hasPerms(user.id, ['confirmations']))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 

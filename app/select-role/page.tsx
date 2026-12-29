@@ -1,3 +1,4 @@
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { redirect } from 'next/navigation'
 import { createClient } from '@/lib/supabase/server'
 import { getAdminClient } from '@/lib/supabase/admin'
@@ -6,7 +7,7 @@ import Link from 'next/link'
 
 export default async function SelectRolePage() {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) redirect('/login')
 
   const admin = getAdminClient()

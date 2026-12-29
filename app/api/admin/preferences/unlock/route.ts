@@ -1,4 +1,5 @@
 import 'server-only'
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
@@ -11,7 +12,7 @@ async function checkAdmin(userId: string) {
 /** 管理者解鎖某位老師指定年度的志願（讓老師可重新修改） */
 export async function POST(request: Request) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (!(await hasPerms(user.id, ['confirmations','selection-panel']))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 

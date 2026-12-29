@@ -1,4 +1,5 @@
 import 'server-only'
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
@@ -17,7 +18,7 @@ async function checkAdmin(userId: string): Promise<boolean> {
 
 export async function GET() {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 
   const { data, error } = await supabaseAdmin
@@ -31,7 +32,7 @@ export async function GET() {
 
 export async function PUT(request: Request) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (!(await hasPerms(user.id, ['scoremap']))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
@@ -47,7 +48,7 @@ export async function PUT(request: Request) {
 
 export async function POST(request: Request) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (!(await hasPerms(user.id, ['scoremap']))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
@@ -64,7 +65,7 @@ export async function POST(request: Request) {
 
 export async function DELETE(request: Request) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (!(await hasPerms(user.id, ['scoremap']))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 

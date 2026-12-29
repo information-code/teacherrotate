@@ -1,3 +1,4 @@
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { getAdminClient } from '@/lib/supabase/admin'
@@ -11,7 +12,7 @@ type Hours = Record<string, Record<string, number>>
 
 async function guard() {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user || !(await hasPerms(user.id, ['whitelist']))) return null
   return getAdminClient()
 }

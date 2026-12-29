@@ -1,3 +1,4 @@
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { guardPage, getAdminAccess } from '@/lib/staff-server'
 import { createClient } from '@/lib/supabase/server'
 import { getAdminClient } from '@/lib/supabase/admin'
@@ -12,7 +13,7 @@ export const dynamic = 'force-dynamic'
 export default async function OvertimePage() {
   await guardPage(['overtime'])
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   const access = user ? await getAdminAccess(user.id) : null
   const admin = getAdminClient()
 

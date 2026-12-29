@@ -1,4 +1,5 @@
 import 'server-only'
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
@@ -6,7 +7,7 @@ import { supabaseAdmin } from '@/lib/supabase/admin'
 /** 教師確認自己的歷年積分無誤（POST = 確認，確認後鎖定） */
 export async function POST() {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 
   // 整輪已截止時，暫停分數確認（與選填志願一致）

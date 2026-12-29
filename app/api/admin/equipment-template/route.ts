@@ -1,4 +1,5 @@
 import 'server-only'
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
@@ -17,7 +18,7 @@ function checklistText(raw: unknown): string {
 /** 下載設備庫 Excel：匯出全部現有設備，管理者編修/新增後再匯入 */
 export async function GET() {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (!(await hasPerms(user.id, ['equipment-config']))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 

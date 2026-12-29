@@ -1,4 +1,5 @@
 import 'server-only'
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
@@ -17,7 +18,7 @@ const STATUSES: ScheduleEventStatus[] = ['draft', 'coordinating', 'published', '
 
 async function guard() {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return { error: NextResponse.json({ error: 'Unauthorized' }, { status: 401 }) }
   if (!(await hasPerms(user.id, PERMS))) return { error: NextResponse.json({ error: 'Forbidden' }, { status: 403 }) }
   return { userId: user.id }

@@ -1,3 +1,4 @@
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { createClient } from '@/lib/supabase/server'
 import { getAdminClient } from '@/lib/supabase/admin'
 import { redirect } from 'next/navigation'
@@ -6,7 +7,7 @@ import { getRotationTarget } from '@/lib/rotation-target'
 
 export default async function TeacherScoresPage() {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) redirect('/login')
 
   const admin = getAdminClient()

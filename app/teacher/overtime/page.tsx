@@ -1,3 +1,4 @@
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { createClient } from '@/lib/supabase/server'
 import { getAdminClient } from '@/lib/supabase/admin'
 import { redirect } from 'next/navigation'
@@ -8,7 +9,7 @@ export const dynamic = 'force-dynamic'
 /** 教師端超鐘簽到：只看得到自己參與的計畫與時段，下載個人簽到表 PDF（無清冊） */
 export default async function TeacherOvertimePage() {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) redirect('/login')
   const admin = getAdminClient()
 

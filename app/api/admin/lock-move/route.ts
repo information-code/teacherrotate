@@ -1,3 +1,4 @@
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
@@ -20,7 +21,7 @@ const zh = (s: string) => `${DAY_LABEL[Number(s.split('-')[0])]}第${s.split('-'
 
 async function guard() {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user || !(await hasPerms(user.id, ['schedule-config', 'schedule-wizard']))) return null
   return user
 }

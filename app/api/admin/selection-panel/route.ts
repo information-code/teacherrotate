@@ -1,4 +1,5 @@
 import 'server-only'
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
@@ -11,7 +12,7 @@ async function checkAdmin(userId: string) {
 /** 讀取某年度的撕榜面板（名額 + 配置）。 */
 export async function GET(request: NextRequest) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (!(await hasPerms(user.id, ['selection-panel']))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
@@ -26,7 +27,7 @@ export async function GET(request: NextRequest) {
 /** 儲存某年度的撕榜面板。body: { year, data: { quotas, placements } } */
 export async function PUT(request: NextRequest) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (!(await hasPerms(user.id, ['selection-panel']))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 

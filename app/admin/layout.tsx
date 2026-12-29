@@ -1,3 +1,4 @@
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { redirect } from 'next/navigation'
 import { createClient } from '@/lib/supabase/server'
 import { getAdminClient } from '@/lib/supabase/admin'
@@ -9,24 +10,22 @@ import { getAdminAccess } from '@/lib/staff-server'
 
 export default async function AdminLayout({ children }: { children: React.ReactNode }) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) redirect('/login')
 
   const admin = getAdminClient()
-  const { data: profile } = await admin
-    .from('profiles')
-    .select('name, email, role')
-    .eq('id', user.id)
-    .single()
+  // 個人資料、權限、網站標題互不相依，一起送出（串著跑會一趟一趟累加）
+  const [{ data: profile }, access, siteTitle] = await Promise.all([
+    admin.from('profiles').select('name, email, role').eq('id', user.id).maybeSingle(),
+    getAdminAccess(user.id),
+    getSiteTitle(),
+  ])
 
   if (!profile) redirect('/teacher')
 
   // superadmin 全功能；其他人依權限矩陣（staff_roster.perms），無任何權限者回教師端。
-  // 各頁另有 guardPage 依單頁權限二次把關。
-  const access = await getAdminAccess(user.id)
+  // 各頁另有 guardPage 依單頁權限二次把關（同一個請求裡 getAdminAccess 有快取，不會再查一次）。
   if (!access) redirect('/teacher')
-
-  const siteTitle = await getSiteTitle()
 
   return (
     <MobileNavProvider>

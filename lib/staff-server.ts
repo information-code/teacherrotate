@@ -1,4 +1,6 @@
 import 'server-only'
+import { getAuthUser } from '@/lib/supabase/auth-user'
+import { cache } from 'react'
 import { NextResponse } from 'next/server'
 import { redirect } from 'next/navigation'
 import { createClient } from '@/lib/supabase/server'
@@ -20,7 +22,8 @@ export interface AdminAccess {
   isDirector: boolean
 }
 
-export async function getAdminAccess(userId: string): Promise<AdminAccess | null> {
+/** 同一個請求裡（layout＋guardPage＋頁面）只查一次；API route 沒有 React 請求範圍，照常每次都查。 */
+export const getAdminAccess = cache(async function getAdminAccess(userId: string): Promise<AdminAccess | null> {
   const [{ data: profile }, { data: roster }] = await Promise.all([
     supabaseAdmin.from('profiles').select('role').eq('id', userId).single(),
     supabaseAdmin.from('staff_roster').select('duty, office, perms')
@@ -42,7 +45,7 @@ export async function getAdminAccess(userId: string): Promise<AdminAccess | null
     userId, role: 'staff', perms: new Set(perms),
     duty, office, isDirector: duty ? isDirector(duty) : false,
   }
-}
+})
 
 /** 是否具備任一權限。perms 傳空陣列＝僅 superadmin 可過 */
 export async function hasPerms(userId: string, perms: string[]): Promise<boolean> {
@@ -59,7 +62,7 @@ export async function hasPerms(userId: string, perms: string[]): Promise<boolean
 export async function requirePerms(perms: string[]):
   Promise<{ access: AdminAccess } | { error: NextResponse }> {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return { error: NextResponse.json({ error: 'Unauthorized' }, { status: 401 }) }
   const access = await getAdminAccess(user.id)
   if (!access || (access.role !== 'superadmin' && !perms.some(p => access.perms.has(p)))) {
@@ -74,7 +77,7 @@ export async function requirePerms(perms: string[]):
  */
 export async function guardPage(perms: string[]): Promise<void> {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) redirect('/login')
   if (!(await hasPerms(user.id, perms))) redirect('/teacher')
 }

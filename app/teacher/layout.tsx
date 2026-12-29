@@ -1,3 +1,4 @@
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { redirect } from 'next/navigation'
 import { createClient } from '@/lib/supabase/server'
 import { getAdminClient } from '@/lib/supabase/admin'
@@ -9,17 +10,19 @@ import { getAdminAccess } from '@/lib/staff-server'
 
 export default async function TeacherLayout({ children }: { children: React.ReactNode }) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) redirect('/login')
 
   const admin = getAdminClient()
 
+  // 個人資料、管理端權限、網站標題三件事互不相依，一起送出（每一趟都要到資料庫來回，串著跑會一趟一趟累加）
   // 用 admin client 讀 profile，繞過 RLS 確保能取得資料
-  let { data: profile } = await admin
-    .from('profiles')
-    .select('name, email, role, employment_type')
-    .eq('id', user.id)
-    .single()
+  const [{ data: profileById }, access, siteTitle] = await Promise.all([
+    admin.from('profiles').select('name, email, role, employment_type').eq('id', user.id).maybeSingle(),
+    getAdminAccess(user.id),
+    getSiteTitle(),
+  ])
+  let profile = profileById
 
   // id 找不到 → 用 email 備援連結（老師先登入、管理者後建 profile 的舊 session 也能自動接上）
   if (!profile && user.email) {
@@ -38,9 +41,8 @@ export default async function TeacherLayout({ children }: { children: React.Reac
   if (!profile) redirect('/unauthorized')
 
   // superadmin 或權限矩陣有任一勾選者，可切換到管理端
-  const canEnterAdmin = Boolean(await getAdminAccess(user.id))
-
-  const siteTitle = await getSiteTitle()
+  // （剛用 email 接上帳號的那一次，權限是用舊 id 查的，可能暫時沒顯示「切換到管理端」；下一頁就正常）
+  const canEnterAdmin = Boolean(access)
 
   return (
     <MobileNavProvider>

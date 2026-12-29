@@ -1,3 +1,4 @@
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { guardPage } from '@/lib/staff-server'
 import { createClient } from '@/lib/supabase/server'
 import { getAdminClient } from '@/lib/supabase/admin'
@@ -8,7 +9,7 @@ export const dynamic = 'force-dynamic'
 export default async function WhitelistPage() {
   await guardPage(['whitelist'])
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
 
   const admin = getAdminClient()
 

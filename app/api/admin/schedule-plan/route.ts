@@ -1,4 +1,5 @@
 import 'server-only'
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
@@ -11,7 +12,7 @@ async function checkAdmin(userId: string) {
 /** 讀取某年度排課結果。 */
 export async function GET(request: NextRequest) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (!(await hasPerms(user.id, ['schedule-config','schedule-wizard']))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
@@ -27,7 +28,7 @@ export async function GET(request: NextRequest) {
  *  發布門檻：未排清單與必排未覆蓋都必須為 0——所有需求配課都要排入。 */
 export async function PATCH(request: NextRequest) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (!(await hasPerms(user.id, ['schedule-config','schedule-wizard']))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 
@@ -88,7 +89,7 @@ export async function PATCH(request: NextRequest) {
 /** 儲存某年度排課結果。body: { year, plan } */
 export async function PUT(request: NextRequest) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
   if (!(await hasPerms(user.id, ['schedule-config','schedule-wizard']))) return NextResponse.json({ error: 'Forbidden' }, { status: 403 })
 

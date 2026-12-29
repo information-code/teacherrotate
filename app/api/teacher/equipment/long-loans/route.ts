@@ -1,4 +1,5 @@
 import 'server-only'
+import { getAuthUser } from '@/lib/supabase/auth-user'
 import { NextRequest, NextResponse } from 'next/server'
 import { createClient } from '@/lib/supabase/server'
 import { supabaseAdmin } from '@/lib/supabase/admin'
@@ -8,7 +9,7 @@ import { addDays, todayStr } from '@/lib/equipment'
 /** 我的長期借用（唯讀＋續借回傳）。回傳 { config 摘要, loans（含設備資訊與續借紀錄） } */
 export async function GET() {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 
   const config = await loadEquipmentConfig()
@@ -73,7 +74,7 @@ export async function GET() {
 /** 續借回傳：拍照＋同意 → 自動展期。body: { id, photos: string[], agree: true } */
 export async function POST(request: NextRequest) {
   const supabase = await createClient()
-  const { data: { user } } = await supabase.auth.getUser()
+  const user = await getAuthUser(supabase)
   if (!user) return NextResponse.json({ error: 'Unauthorized' }, { status: 401 })
 
   const { id, photos, agree } = await request.json()
