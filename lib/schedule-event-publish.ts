@@ -2,8 +2,8 @@ import 'server-only'
 import { randomUUID } from 'crypto'
 import { supabaseAdmin } from './supabase/admin'
 import { getAdminAccess } from './staff-server'
-import { normalizeEventData, isTmpRef, reassignHourDeltas, type ScheduleEventData } from './schedule-event'
-import { subjectClassKey, classLabel, DAY_LABEL } from './scheduling'
+import { normalizeEventData, isTmpRef, reassignHourDeltas, pendingAccountName, nativeClassLessons, NATIVE_SUBJECT, type ScheduleEventData } from './schedule-event'
+import { subjectClassKey, classLabel, DAY_LABEL, normalizeScheduleConfig } from './scheduling'
 import { defaultTeacherAllocation, allocRole, homeroomGrade, type TeacherAllocation } from './allocation'
 import { VIRTUAL_EMAIL_DOMAIN } from './utils'
 import { createPlanVersion } from './schedule-version-server'
@@ -38,6 +38,9 @@ const spans = (q: { day: number; period: number; size: number }) =>
 const sigOf = (list: { id: string; day: number; period: number; teacherId: string }[]) =>
   list.map(l => `${l.id}@${l.day}-${l.period}@${l.teacherId}`).sort().join('|')
 const ckLabel = (ck: string) => { const [g, i] = ck.split('-').map(Number); return classLabel(g, i) }
+/** 換人清單裡的本土語（原班）：超鐘點比對發布前／後的週課務時，各自套回原本／新的老師（待聘換成建好的帳號 id）。 */
+export const nativeMovesOf = (rs: ScheduleEventData['reassignments'], resolve: (ref: string) => string = x => x) =>
+  rs.filter(r => r.subject === NATIVE_SUBJECT).map(r => ({ classKey: r.classKey, fromTeacherId: r.fromTeacherId, toTeacherId: resolve(r.toRef) }))
 export interface PublishResult { status: number; json: Record<string, unknown> }
 const bad = (error: string, status = 400, extra: Record<string, unknown> = {}): PublishResult => ({ status, json: { error, ...extra } })
 const okJson = (json: Record<string, unknown>): PublishResult => ({ status: 200, json })
@@ -104,7 +107,7 @@ export async function runEventPublish(opts: { userId: string; body: Record<strin
     const want = m ? { day: m.day, period: m.period } : { day: l.day, period: l.period }
     if (s.day !== want.day || s.period !== want.period) return bad(`${l.classLabel} ${l.subject} 的位置和採用的方案不一致`, 409, { stale: true })
   }
-  const unused = data.reassignments.filter(r => !used.has(reKey(r.classKey, r.subject, r.fromTeacherId)))
+  const unused = data.reassignments.filter(r => r.subject !== NATIVE_SUBJECT && !used.has(reKey(r.classKey, r.subject, r.fromTeacherId)))
   if (unused.length) return bad(`課表上已經沒有 ${unused.map(r => `${ckLabel(r.classKey)}${r.subject}`).join('、')} 這門課（課表在協調期間被改過？）`, 409, { stale: true })
 
   // ── 名字、接課的人 ──
@@ -119,7 +122,7 @@ export async function runEventPublish(opts: { userId: string; body: Record<strin
   for (const s of tmpUsed) if (s.createdId) accountIds.set(s.ref, s.createdId)
   const resolve = (ref: string) => (isTmpRef(ref) ? accountIds.get(ref) ?? ref : ref)
   const tmpOf = (ref: string) => tmpUsed.find(s => s.ref === ref || s.createdId === ref || accountIds.get(s.ref) === ref)
-  const nameOf = (ref: string) => { const t = tmpOf(ref); return t ? (t.name || '待聘代課') : (prof.get(ref)?.name ?? '？') }
+  const nameOf = (ref: string) => { const t = tmpOf(ref); return t ? pendingAccountName(data.substitutes, t) : (prof.get(ref)?.name ?? '？') }
 
   // ── 導師課 ──
   const { data: hrRows } = await supabaseAdmin.from('schedule_homeroom').select('class_key, cells').eq('year', year)
@@ -147,6 +150,10 @@ export async function runEventPublish(opts: { userId: string; body: Record<strin
   // ── 科任配班、排課標記 ──
   const { data: schRow } = await supabaseAdmin.from('schedule_config').select('config').eq('year', year).maybeSingle()
   const rawCfg = (schRow?.config ?? {}) as Record<string, unknown>
+  // 本土語（原班）不在課表裡：照設定核對——這班還有本土語鎖課、配班還是原本那位
+  const nativeCur = nativeClassLessons(normalizeScheduleConfig(rawCfg), {}) as Lesson[]
+  const nativeStale = data.reassignments.filter(r => r.subject === NATIVE_SUBJECT && !nativeCur.some(l => l.classKey === r.classKey && l.teacherId === r.fromTeacherId))
+  if (nativeStale.length) return bad(`${nativeStale.map(r => ckLabel(r.classKey)).join('、')} 的本土語已經不是原本的老師上（科任配班在協調期間被改過？）請回到登記重新指定`, 409, { stale: true })
   const sct = { ...((rawCfg.subjectClassTeacher ?? {}) as Record<string, string>) }
   const sctChanges: { key: string; label: string; from: string; to: string }[] = []
   for (const r of data.reassignments) {
@@ -175,7 +182,7 @@ export async function runEventPublish(opts: { userId: string; body: Record<strin
   })
 
   // ── 配課統計（④-2） ──
-  const deltas = reassignHourDeltas(cur, data.reassignments)
+  const deltas = reassignHourDeltas([...cur, ...nativeCur], data.reassignments)   // 本土語每班節數＝鎖課格數
   const realRefs = Object.keys(deltas).filter(r => !isTmpRef(r))
   const { data: allocRows } = realRefs.length
     ? await supabaseAdmin.from('allocation').select('teacher_id, data').eq('year', year).in('teacher_id', realRefs)
@@ -252,15 +259,15 @@ export async function runEventPublish(opts: { userId: string; body: Record<strin
   const access = await getAdminAccess(user.id)
 
   if (dryRun) {
-    const overtime = await analyzeEventOvertime({ year, access, leaveIds, oldPlaced: cur, oldHr: hrNow, newPlaced: buildPlaced(), newHr: hrMerged })
+    const overtime = await analyzeEventOvertime({ year, access, leaveIds, oldPlaced: cur, oldHr: hrNow, newPlaced: buildPlaced(), newHr: hrMerged, nativeMoves: nativeMovesOf(data.reassignments, resolve) })
       .catch(e => { warnings.push(`超鐘點檢查失敗：${e instanceof Error ? e.message : String(e)}`); return null })
     const reassigned = Array.from(new Map(data.reassignments.map(r => [reKey(r.classKey, r.subject, r.fromTeacherId), {
       label: `${ckLabel(r.classKey)} ${r.subject}`, from: nameOf(r.fromTeacherId), to: nameOf(r.toRef),
-      count: cur.filter(l => l.classKey === r.classKey && l.subject === r.subject && l.teacherId === r.fromTeacherId).length,
+      count: [...cur, ...nativeCur].filter(l => l.classKey === r.classKey && l.subject === r.subject && l.teacherId === r.fromTeacherId).length,
     }])).values())
     return okJson({
       dryRun: true,
-      accounts: tmpUsed.map(s => ({ ref: s.ref, name: s.name || '待聘代課', employmentType: s.employmentType, existingId: s.createdId ?? null })),
+      accounts: tmpUsed.map(s => ({ ref: s.ref, name: pendingAccountName(data.substitutes, s), employmentType: s.employmentType, existingId: s.createdId ?? null })),
       reassigned, moves: moveLines, roomChanged,
       homeroom: hrChanges, config: sctChanges, marks: markChanges, allocation: allocChanges,
       versions: { before: reuseV1 ? { reuse: true, seq: reuseV1.seq } : { reuse: false, seq: null }, afterLabel: `人員異動：${evRow.title}` },
@@ -280,12 +287,12 @@ export async function runEventPublish(opts: { userId: string; body: Record<strin
     if (accountIds.has(s.ref)) continue
     const pid = randomUUID()
     const { error } = await supabaseAdmin.from('profiles').insert({
-      id: pid, name: s.name || '待聘代課', email: `pending-${randomUUID().slice(0, 8)}${VIRTUAL_EMAIL_DOMAIN}`,
+      id: pid, name: pendingAccountName(data.substitutes, s), email: `pending-${randomUUID().slice(0, 8)}${VIRTUAL_EMAIL_DOMAIN}`,
       role: 'teacher', employment_type: s.employmentType === 'hourly' ? 'hourly' : 'substitute',
     })
-    if (error) return bad(`建立待聘帳號「${s.name}」失敗：${error.message}（課表沒有動）`, 500)
+    if (error) return bad(`建立待聘帳號「${pendingAccountName(data.substitutes, s)}」失敗：${error.message}（課表沒有動）`, 500)
     accountIds.set(s.ref, pid)
-    createdNow.push({ ref: s.ref, id: pid, name: s.name || '待聘代課' })
+    createdNow.push({ ref: s.ref, id: pid, name: pendingAccountName(data.substitutes, s) })
   }
   if (createdNow.length) {
     // 建好的 id 立刻記回異動：後面任何一步失敗再按發布，會沿用這些帳號、不會多建
@@ -351,7 +358,7 @@ export async function runEventPublish(opts: { userId: string; body: Record<strin
   issues.push(...allocSkipped)
 
   // 7. 異動紀錄
-  const accounts = tmpUsed.map(s => ({ ref: s.ref, id: accountIds.get(s.ref)!, name: s.name || '待聘代課' }))
+  const accounts = tmpUsed.map(s => ({ ref: s.ref, id: accountIds.get(s.ref)!, name: pendingAccountName(data.substitutes, s) }))
   evData = {
     ...evData,
     substitutes: evData.substitutes.map(s => accountIds.has(s.ref) ? { ...s, createdId: accountIds.get(s.ref)! } : s),
@@ -365,7 +372,7 @@ export async function runEventPublish(opts: { userId: string; body: Record<strin
     if (error) issues.push(`課表已發布，但異動紀錄沒更新成「已發布」（${error.message}）`)
   }
 
-  const overtime = await analyzeEventOvertime({ year, access, leaveIds, oldPlaced: cur, oldHr: hrNow, newPlaced: nextPlaced, newHr: hrMerged })
+  const overtime = await analyzeEventOvertime({ year, access, leaveIds, oldPlaced: cur, oldHr: hrNow, newPlaced: nextPlaced, newHr: hrMerged, nativeMoves: nativeMovesOf(data.reassignments, resolve) })
     .catch(() => null)
   return okJson({ ok: true, planAt, versionBefore: v1Seq, versionAfter: v2.seq, accounts, issues, overtime })
 }

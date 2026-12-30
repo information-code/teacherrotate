@@ -1,6 +1,6 @@
 import 'server-only'
 import { supabaseAdmin } from './supabase/admin'
-import { normalizeScheduleConfig } from './scheduling'
+import { normalizeScheduleConfig, subjectClassKey } from './scheduling'
 import { normalizeConfig as normalizeAllocConfig } from './allocation'
 import { makeCourseBuilder, type TeacherCourse } from './overtime-courses'
 import { buildSkipSet, type OtHoliday, type OtSkipDate } from './overtime'
@@ -25,6 +25,8 @@ export async function analyzeEventOvertime(opts: {
   oldHr: Record<string, Record<string, string>>
   newPlaced: PlacedResult[]
   newHr: Record<string, Record<string, string>>
+  /** 這次異動的本土語（原班）換人：發布前的週課務用原本的老師、發布後用新的（不管設定已經寫進去了沒） */
+  nativeMoves?: { classKey: string; fromTeacherId: string; toTeacherId: string }[]
 }): Promise<OtContext> {
   const today = todayTW()
   const [{ data: schRow }, { data: allocCfgRow }, { data: allocRows }, { data: holidays }, { data: skips }] = await Promise.all([
@@ -34,13 +36,19 @@ export async function analyzeEventOvertime(opts: {
     supabaseAdmin.from('holidays').select('date, name, is_holiday'),
     supabaseAdmin.from('overtime_skip_dates').select('id, date, name'),
   ])
-  const build = makeCourseBuilder({
-    config: normalizeScheduleConfig(schRow?.config),
-    allocConfig: normalizeAllocConfig(allocCfgRow?.config),
-    allocRows: allocRows ?? [],
-  })
-  const before = build(opts.oldPlaced, opts.oldHr)
-  const after = build(opts.newPlaced, opts.newHr)
+  const cfg = normalizeScheduleConfig(schRow?.config)
+  const withNative = (side: 'from' | 'to') => {
+    if (!opts.nativeMoves?.length) return cfg
+    const sct = { ...cfg.subjectClassTeacher }
+    for (const m of opts.nativeMoves) {
+      const [g, i] = m.classKey.split('-').map(Number)
+      sct[subjectClassKey(g, i, '本土語')] = side === 'from' ? m.fromTeacherId : m.toTeacherId
+    }
+    return { ...cfg, subjectClassTeacher: sct }
+  }
+  const builder = (config: typeof cfg) => makeCourseBuilder({ config, allocConfig: normalizeAllocConfig(allocCfgRow?.config), allocRows: allocRows ?? [] })
+  const before = builder(withNative('from'))(opts.oldPlaced, opts.oldHr)
+  const after = builder(withNative('to'))(opts.newPlaced, opts.newHr)
   const at = (list: TeacherCourse[] | undefined) => new Map((list ?? []).map(c => [`${c.weekday}-${c.period}`, `${c.class_name}｜${c.domain}`]))
 
   // 哪些老師的哪幾格變了

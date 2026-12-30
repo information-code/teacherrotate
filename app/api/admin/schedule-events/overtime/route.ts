@@ -6,6 +6,7 @@ import { isDateStr, OT_DAY_ZH } from '@/lib/overtime'
 import { overCapWarning } from '@/lib/overtime-server'
 import { analyzeEventOvertime } from '@/lib/schedule-event-server'
 import { normalizeEventData, planOtApply } from '@/lib/schedule-event'
+import { nativeMovesOf } from '@/lib/schedule-event-publish'
 import type { PlacedResult } from '@/lib/schedule-engine'
 
 export const maxDuration = 60   // 分析要讀兩份版本＋全部超鐘點時段；套用要逐筆切段
@@ -33,6 +34,8 @@ async function loadContext(id: string, access: AdminAccess) {
   const ctx = await analyzeEventOvertime({
     year: ev.year, access, leaveIds: data.people.filter(p => p.role === 'leave').map(p => p.teacherId),
     oldPlaced: v1.placed, oldHr: v1.homeroom ?? {}, newPlaced: v2.placed, newHr: v2.homeroom ?? {},
+    // 待聘代課發布時建了帳號：配班寫的是帳號 id
+    nativeMoves: nativeMovesOf(data.reassignments, ref => data.substitutes.find(s => s.ref === ref)?.createdId ?? ref),
   })
   const publishDay = ev.published_at ? new Date(ev.published_at).toLocaleDateString('sv-SE', { timeZone: 'Asia/Taipei' }) : ctx.today
   return { ev, data, ctx, publishDay }

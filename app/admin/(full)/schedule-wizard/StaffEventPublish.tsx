@@ -1,7 +1,7 @@
 'use client'
 
 import { useEffect, useMemo, useState } from 'react'
-import { EventRepair, type EngineInput, type PlacedResult, type RepairReassign } from '@/lib/schedule-engine'
+import { EventRepair, type EngineInput, type PlacedResult, type RepairReassign, type RepairOffEntry } from '@/lib/schedule-engine'
 import {
   defaultOtDecisions, otEff, otNeedsSplit, addDaysStr,
   type OtContext, type OtCourse, type ScheduleEventData,
@@ -40,6 +40,8 @@ export function PublishFlow(props: {
   year: number
   data: ScheduleEventData
   eventInput: EngineInput | null
+  baseInput: EngineInput | null   // 換人前的設定（v1 計分、不回溯對照）
+  offEntries: RepairOffEntry[]    // 個人不排課每一筆（說明被哪一筆擋；放寬的格已在 input.blockedRelax）
   classTeacher: Record<string, string>
   reassign: RepairReassign[]
   noCoordinate: string[]
@@ -74,7 +76,7 @@ export function PublishFlow(props: {
 
       // 2. 在最新的課表上重新檢查方案（引擎在瀏覽器跑，讓畫面先更新一下）
       await new Promise(r => setTimeout(r, 30))
-      const repair = new EventRepair({ input: props.eventInput, placed, hrCells, classTeacher: props.classTeacher, reassign: props.reassign, noCoordinate: props.noCoordinate })
+      const repair = new EventRepair({ input: props.eventInput, baseInput: props.baseInput ?? undefined, placed, hrCells, classTeacher: props.classTeacher, reassign: props.reassign, noCoordinate: props.noCoordinate, moveIds: props.data.moveLessons, relax: props.data.relax, offEntries: props.offEntries })
       const ev = repair.evaluate(data.chosen.moves)
       if (!ev.ok) { setPhase('invalid'); setMsg(ev.error); return }
       const mat = repair.materialize(data.chosen.moves)

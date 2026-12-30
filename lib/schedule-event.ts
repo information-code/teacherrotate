@@ -4,6 +4,8 @@
  *  不存進 schedule_plan：協調可能拖好幾天，期間任何一次調課存檔都會整份覆寫 plan。 */
 
 import { weekdayCounts, rangesOverlap } from './overtime'
+import { classLabel, subjectClassKey, parseSlotKey, HOMEROOM_SELF, OFF_CATEGORY_LABEL, DEFAULT_PERIODS, type ScheduleConfig } from './scheduling'
+import type { PlacedResult, EngineInput, RepairOffEntry } from './schedule-engine'
 
 export type ScheduleEventStatus = 'draft' | 'coordinating' | 'published' | 'cancelled'
 export const EVENT_STATUS_LABEL: Record<ScheduleEventStatus, string> = {
@@ -14,7 +16,12 @@ export const ACTIVE_EVENT_STATUSES: ScheduleEventStatus[] = ['draft', 'coordinat
 
 /** 這次異動裡的人：請假者／接替職務的校內老師／其他加進來的老師（他們的課也列進去向表）。 */
 export type EventPersonRole = 'leave' | 'successor' | 'other'
-export interface EventPerson { teacherId: string; role: EventPersonRole }
+export interface EventPerson {
+  teacherId: string
+  role: EventPersonRole
+  /** 接職務的人：接誰的職務（請假者，或鏈上另一位接職務的人）。沒填＝第一位請假者。新職務＝那個人的職務（系統帶入，不用填）。 */
+  replaces?: string
+}
 
 /** 代課：校內既有老師（ref＝profile id），或還沒找到人的待聘代課（ref＝'tmp:xxxxxxxx'）。
  *  待聘代課到發布時才建帳號——中途取消就不會留下多餘帳號；建好的 id 記在 createdId，發布重試時沿用。 */
@@ -45,6 +52,8 @@ export interface EventChosen {
   softDelta: number
   coordinate: string[]      // 要協調的人（teacher id）
   desc: string
+  /** 課務組取消打勾放寬的規則，這個方案實際碰到的（白話）。沒放寬＝空。 */
+  violations: string[]
 }
 
 /** 發布結果（只有發布 API 會寫；草稿 API 一律沿用資料庫裡的值）。 */
@@ -62,6 +71,10 @@ export interface ScheduleEventData {
   substitutes: EventSubstitute[]
   roleChanges: EventRoleChange[]
   reassignments: EventReassign[]
+  /** 要調課的課（lesson id）：① 點紅格選「調課」的那幾節。還是由換人後的老師上，第 ③ 步只幫這些課換時間。 */
+  moveLessons: string[]
+  /** 課務組取消打勾、願意放寬的規則（硬規則 key、'must:<必須級 key>'、'off:<個人不排課 id>'、'noRollback'）。空＝全部都要守。 */
+  relax: string[]
   exclusions: EventExclusions
   chosen: EventChosen | null
   checklist: Record<string, boolean>   // teacher id → 已協調（只是提醒，不擋發布）
@@ -72,13 +85,26 @@ export interface ScheduleEventData {
 
 export const TMP_REF_PREFIX = 'tmp:'
 export const isTmpRef = (ref: string) => ref.startsWith(TMP_REF_PREFIX)
+
+/** 代課的稱呼：有填名字就用名字；沒填時，只有一位待聘就叫「代課」，好幾位依序叫「代課甲、代課乙…」。
+ *  代課通常是排完課才去找的人，所以名字可以空著。 */
+export function substituteLabel(subs: EventSubstitute[], ref: string): string {
+  const s = subs.find(x => x.ref === ref)
+  if (s?.name.trim()) return s.name.trim()
+  const tmp = subs.filter(x => isTmpRef(x.ref))
+  const i = tmp.findIndex(x => x.ref === ref)
+  if (tmp.length <= 1 || i < 0) return '代課'
+  return `代課${'甲乙丙丁戊己庚辛壬癸'[i] ?? String(i + 1)}`
+}
+/** 發布時建立待聘帳號用的名字：沒填名字就叫「待聘代課」「待聘代課甲」…，之後到白名單改。 */
+export const pendingAccountName = (subs: EventSubstitute[], s: EventSubstitute) => s.name.trim() || `待聘${substituteLabel(subs, s.ref)}`
 export function newTmpRef(): string {
   const r = typeof crypto !== 'undefined' && 'randomUUID' in crypto ? crypto.randomUUID() : Math.random().toString(16).slice(2) + Date.now().toString(16)
   return TMP_REF_PREFIX + r.replace(/-/g, '').slice(0, 8)
 }
 
 export function emptyEventData(): ScheduleEventData {
-  return { people: [], substitutes: [], roleChanges: [], reassignments: [], exclusions: { lessonIds: [], teacherIds: [], classKeys: [] }, chosen: null, checklist: {}, note: '', publish: null, overtime: null }
+  return { people: [], substitutes: [], roleChanges: [], reassignments: [], moveLessons: [], relax: [], exclusions: { lessonIds: [], teacherIds: [], classKeys: [] }, chosen: null, checklist: {}, note: '', publish: null, overtime: null }
 }
 
 // ── 正規化：API 收到的 data 一律過這裡，丟掉格式不對的項目，不信任前端 ──
@@ -100,7 +126,8 @@ export function normalizeEventData(raw: unknown): ScheduleEventData {
   for (const p of arr(d.people).map(obj)) {
     const teacherId = str(p.teacherId), role = ROLES.includes(p.role as EventPersonRole) ? p.role as EventPersonRole : null
     if (!teacherId || !role || seenPeople.has(teacherId)) continue
-    seenPeople.add(teacherId); people.push({ teacherId, role })
+    const replaces = str(p.replaces)
+    seenPeople.add(teacherId); people.push({ teacherId, role, ...(replaces && replaces !== teacherId ? { replaces } : {}) })
   }
   const seenSubs = new Set<string>()
   const substitutes: EventSubstitute[] = []
@@ -137,7 +164,8 @@ export function normalizeEventData(raw: unknown): ScheduleEventData {
       .map(m => ({ classKey: str(m.classKey, 8), from: str(m.from, 5), to: str(m.to, 5), subject: str(m.subject, 40), ...(m.pair === true ? { pair: true } : {}) }))
       .filter(m => isClassKey(m.classKey) && isSlot(m.from) && isSlot(m.to) && m.subject)
     const softDelta = Number(c.softDelta)
-    chosen = { moves, hrMoves, softDelta: Number.isFinite(softDelta) ? softDelta : 0, coordinate: uniqStr(c.coordinate), desc: str(c.desc, 2000) }
+    chosen = { moves, hrMoves, softDelta: Number.isFinite(softDelta) ? softDelta : 0, coordinate: uniqStr(c.coordinate), desc: str(c.desc, 2000),
+      violations: arr(c.violations).map(x => str(x, 300)).filter(Boolean).slice(0, 50) }
   }
   const checklist: Record<string, boolean> = {}
   for (const [k, v] of Object.entries(obj(d.checklist)).slice(0, MAX)) if (k) checklist[k.slice(0, 64)] = v === true
@@ -155,7 +183,8 @@ export function normalizeEventData(raw: unknown): ScheduleEventData {
     const o = obj(d.overtime)
     overtime = { at: str(o.at, 40), skipped: o.skipped === true, log: arr(o.log).map(x => str(x, 500)).filter(Boolean) }
   }
-  return { people, substitutes, roleChanges, reassignments, exclusions, chosen, checklist, note: str(d.note, 2000), publish, overtime }
+  return { people, substitutes, roleChanges, reassignments, moveLessons: uniqStr(d.moveLessons),
+    relax: uniqStr(d.relax).filter(k => /^((must:)?[A-Za-z0-9_]{1,40}|off:[A-Za-z0-9-]{1,64})$/.test(k)).slice(0, 60), exclusions, chosen, checklist, note: str(d.note, 2000), publish, overtime }
 }
 
 /** 狀態能怎麼走（published 只能經由發布 API，不在這裡）。 */
@@ -164,6 +193,52 @@ export function canTransition(from: ScheduleEventStatus, to: ScheduleEventStatus
   if (from === 'draft') return to === 'coordinating' || to === 'cancelled'
   if (from === 'coordinating') return to === 'draft' || to === 'cancelled'
   return false   // published／cancelled 是終點
+}
+
+// ── 本土語（原班閩南語） ──
+// 不在引擎課表裡：時間是鎖課固定的、老師看科任配班「本土語」。人員異動把它當成「時間不能動、可以換人」的課：
+// ① 可以點、可以交給別人上，但沒有「但要調課」；撞到別的課就調另一堂。換人寫回科任配班（發布時）。
+export const NATIVE_SUBJECT = '本土語'
+const NATIVE_ID_PREFIX = 'native|'
+export const isNativeLessonId = (id: string) => id.startsWith(NATIVE_ID_PREFIX)
+
+/** 每班本土語鎖課格 × 科任配班的本土語老師 → 一節一堂（id＝native|班|格）。導師自己上、沒指派（直播）的不列。 */
+export function nativeClassLessons(
+  config: Pick<ScheduleConfig, 'lockTypes' | 'lockCells' | 'subjectClassTeacher'>,
+  teacherNames: Record<string, string>,
+): PlacedResult[] {
+  const nativeTypeIds = new Set(config.lockTypes.filter(t => t.isNative).map(t => t.id))
+  const out: PlacedResult[] = []
+  for (const [ck, cells] of Object.entries(config.lockCells)) {
+    const [g, i] = ck.split('-').map(Number)
+    const tid = config.subjectClassTeacher[subjectClassKey(g, i, NATIVE_SUBJECT)] ?? ''
+    if (!tid || tid === HOMEROOM_SELF) continue
+    for (const [slot, ltid] of Object.entries(cells)) {
+      if (!nativeTypeIds.has(ltid)) continue
+      const { day, period } = parseSlotKey(slot)
+      out.push({
+        id: `${NATIVE_ID_PREFIX}${ck}|${slot}`, classKey: ck, grade: g, classLabel: classLabel(g, i), subject: NATIVE_SUBJECT,
+        teacherId: tid, teacherName: teacherNames[tid] ?? '', size: 1, parity: 'weekly', day, period, roomId: null,
+      })
+    }
+  }
+  return out.sort((a, b) => a.day - b.day || a.period - b.period || a.classKey.localeCompare(b.classKey, undefined, { numeric: true }))
+}
+
+/** 換人清單裡的本土語套進科任配班（只換「現在還是原本那位」的班）：引擎才會把那幾節算成接的人的本土語時段。 */
+export function applyNativeReassign<T extends Pick<ScheduleConfig, 'subjectClassTeacher'>>(
+  config: T,
+  reassign: { classKey: string; subject: string; fromTeacherId: string; toRef: string }[],
+): T {
+  const ns = reassign.filter(r => r.subject === NATIVE_SUBJECT)
+  if (!ns.length) return config
+  const sct = { ...config.subjectClassTeacher }
+  for (const r of ns) {
+    const [g, i] = r.classKey.split('-').map(Number)
+    const k = subjectClassKey(g, i, NATIVE_SUBJECT)
+    if (sct[k] === r.fromTeacherId) sct[k] = r.toRef
+  }
+  return { ...config, subjectClassTeacher: sct }
 }
 
 /** 換人後每位老師每科每年級的節數變化（配課統計同步用）：某班某科的每一堂，週課＝節數、單雙週＝一半。
@@ -313,4 +388,34 @@ export function planOtApply(ctx: OtContext, cutoff: string, decisions: { slotId:
     else added.push({ who, weekday: st.next.weekday, period: st.next.period, eff: st.newRange })
   }
   return { steps, blocked, problems }
+}
+
+// ── 放寬某一筆個人不排課（② 規則勾選）──
+/** 不排課時段的白話：週二整天、週五 5–7 節。 */
+export function offSlotsText(slots: string[]): string {
+  const byDay = new Map<number, number[]>()
+  for (const k of slots) { const q = parseSlotKey(k); (byDay.get(q.day) ?? byDay.set(q.day, []).get(q.day)!).push(q.period) }
+  return Array.from(byDay.entries()).sort((a, b) => a[0] - b[0]).map(([d, ps]) => {
+    ps.sort((a, b) => a - b)
+    const day = `週${'一二三四五'[d - 1]}`
+    if (ps.length >= DEFAULT_PERIODS && ps[0] === 1) return `${day}整天`
+    const runs: string[] = []
+    for (let i = 0; i < ps.length;) { let j = i; while (j + 1 < ps.length && ps[j + 1] === ps[j] + 1) j++; runs.push(i === j ? `${ps[i]}` : `${ps[i]}–${ps[j]}`); i = j + 1 }
+    return `${day} ${runs.join('、')} 節`
+  }).join('、')
+}
+/** 排課設定裡每一筆個人不排課（mode＝off）。label＝「老師「說明」」。 */
+export function offEntriesOf(config: ScheduleConfig, names: Record<string, string>): RepairOffEntry[] {
+  return config.personalOff.filter(p => p.mode !== 'on' && p.slots.length)
+    .map(p => ({ id: p.id, teacherId: p.teacherId, slots: [...p.slots], label: `${names[p.teacherId] ?? '老師'}「${p.note.trim() || OFF_CATEGORY_LABEL[p.category] || '不排課'}」` }))
+}
+/** 拿掉那幾筆不排課之後少掉的格（老師 → 格）＝要放寬的格；別的來源（另一筆、年級共同、外師…）還擋著的格不算。 */
+export function releasedBlocked(full: EngineInput, without: EngineInput): Record<string, string[]> {
+  const out: Record<string, string[]> = {}
+  for (const [tid, ss] of Object.entries(full.teacherBlocked)) {
+    const still = new Set(without.teacherBlocked[tid] ?? [])
+    const freed = ss.filter(x => !still.has(x))
+    if (freed.length) out[tid] = freed
+  }
+  return out
 }
